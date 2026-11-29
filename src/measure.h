@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <ctime>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -39,13 +40,15 @@ inline void writeMeasurements(const std::vector<WorkerStat>& all,
                               const std::vector<double>& stalenessMax,
                               const std::vector<long long>& stalenessCount,
                               const std::vector<long long>& noBoundCount,
-                              const std::string& backend, size_t teamCount, size_t teamSize,
+                              const std::string& variant, size_t teamCount, size_t teamSize,
                               size_t nprobe, size_t k, size_t nq, size_t d,
-                              double queryTime, float recall) {
+                              double queryTime, float recall,
+                              const std::string& dir = "measurements") {
     if (all.size() < 2) {
         return;  // not the master, or a mode that gathers nothing
     }
-    mkdir("measurements", 0755);  // already there is not an error worth reporting
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);  // already there is not an error worth reporting
 
     // Unique per run: two runs can start in the same second, but not from the
     // same process.
@@ -59,7 +62,7 @@ inline void writeMeasurements(const std::vector<WorkerStat>& all,
 
     // Repeated into every file so one can be read without a join.
     char id[256];
-    snprintf(id, sizeof(id), "%s,%s,%d,%d,%d,%d", runId, backend.c_str(), (int)teamCount,
+    snprintf(id, sizeof(id), "%s,%s,%d,%d,%d,%d", runId, variant.c_str(), (int)teamCount,
              (int)teamSize, (int)nprobe, (int)k);
 
     struct Open {
@@ -106,8 +109,8 @@ inline void writeMeasurements(const std::vector<WorkerStat>& all,
     }
 
     // ---- 1. dimensions evaluated: per hop, against doing all of it ----
-    FILE* f = Open::at("measurements/dims_evaluated.csv",
-                       "run_id,backend,bvec,bdim,nprobe,k,hop_id,dims_evaluated,"
+    FILE* f = Open::at((dir + "/dims_evaluated.csv").c_str(),
+                       "run_id,variant,bvec,bdim,nprobe,k,hop_id,dims_evaluated,"
                        "dims_no_pruning,pct_of_no_pruning");
     if (f != nullptr) {
         for (int p = 0; p < hops; p++) {
@@ -125,8 +128,8 @@ inline void writeMeasurements(const std::vector<WorkerStat>& all,
     // ---- 2. candidates per hop ----
     // forwarded is the column that separates this from an implementation
     // that compacts: here it equals reached, alive or not.
-    f = Open::at("measurements/candidates_per_hop.csv",
-                 "run_id,backend,bvec,bdim,nprobe,k,hop_id,reached,alive,skipped_pct,forwarded");
+    f = Open::at((dir + "/candidates_per_hop.csv").c_str(),
+                 "run_id,variant,bvec,bdim,nprobe,k,hop_id,reached,alive,skipped_pct,forwarded");
     if (f != nullptr) {
         long long offered = compare[0];
         for (int p = 0; p < hops; p++) {
@@ -140,8 +143,8 @@ inline void writeMeasurements(const std::vector<WorkerStat>& all,
     }
 
     // ---- 3. bytes per hop ----
-    f = Open::at("measurements/bytes_per_hop.csv",
-                 "run_id,backend,bvec,bdim,nprobe,k,hop_id,bytes_fwd,bytes_per_query,heap_bytes");
+    f = Open::at((dir + "/bytes_per_hop.csv").c_str(),
+                 "run_id,variant,bvec,bdim,nprobe,k,hop_id,bytes_fwd,bytes_per_query,heap_bytes");
     if (f != nullptr) {
         for (int p = 0; p < hops; p++) {
             fprintf(f, "%s,%d,%lld,%.2f,%lld\n", id, p + 1, bytes[p],
@@ -162,8 +165,8 @@ inline void writeMeasurements(const std::vector<WorkerStat>& all,
         }
     }
     double runSkew = (busyLo > 0.0) ? (busyHi / busyLo) : 0.0;
-    f = Open::at("measurements/busy_skew.csv",
-                 "run_id,backend,bvec,bdim,nprobe,k,worker,row,col,"
+    f = Open::at((dir + "/busy_skew.csv").c_str(),
+                 "run_id,variant,bvec,bdim,nprobe,k,worker,row,col,"
                  "busy_s,total_s,idle_pct,other_pct,run_skew");
     if (f != nullptr) {
         for (size_t r = 1; r < all.size(); r++) {
@@ -178,8 +181,8 @@ inline void writeMeasurements(const std::vector<WorkerStat>& all,
     }
 
     // ---- 5. threshold staleness: per vector-level stage ----
-    f = Open::at("measurements/threshold_staleness.csv",
-                 "run_id,backend,bvec,bdim,nprobe,k,round,mean_pct,worst_pct,queries,no_bound");
+    f = Open::at((dir + "/threshold_staleness.csv").c_str(),
+                 "run_id,variant,bvec,bdim,nprobe,k,round,mean_pct,worst_pct,queries,no_bound");
     if (f != nullptr) {
         for (size_t r = 0; r < stalenessSum.size(); r++) {
             long long cnt = (r < stalenessCount.size()) ? stalenessCount[r] : 0;
@@ -192,8 +195,8 @@ inline void writeMeasurements(const std::vector<WorkerStat>& all,
     }
 
     // ---- 6. one row per run, to join the five against ----
-    f = Open::at("measurements/runs.csv",
-                 "run_id,backend,bvec,bdim,nprobe,k,nq,d,workers,qps,latency_ms,recall,"
+    f = Open::at((dir + "/runs.csv").c_str(),
+                 "run_id,variant,bvec,bdim,nprobe,k,nq,d,workers,qps,latency_ms,recall,"
                  "dim_ops,bytes_fwd,cand_offered,busy_skew,stale_mean_pct,mem_mb");
     if (f != nullptr) {
         long long dimOps = 0, bytesFwd = 0, rssKb = 0;

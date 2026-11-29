@@ -4,6 +4,7 @@
 #include <mpi.h>
 
 #include <argparse/argparse.hpp>
+#include <chrono>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -159,12 +160,53 @@ int main(int argc, char* argv[]) {
         .help("")
         .default_value(1.0f)
         .scan<'f', float>();
+    // ---- run variant (added for the experiments, not part of the authors' code) ----
+    // Exactly one variant runs per launch. --baseline is the authors' original
+    // Harmony search (hybrid vector + dimension partition), unchanged. New
+    // variants get their own flag here and an entry in kVariants below.
+    program.add_argument("--baseline")
+        .help("variant: the authors' original Harmony search (hybrid vector + dimension partition); "
+              "the default when no variant flag is given")
+        .default_value(false)
+        .implicit_value(true);
+    program.add_argument("--measurements_dir")
+        .help("folder the measurement CSVs are appended to (added for the experiments); default "
+              "~/expirementresult/<YYYYMMDDHHMM Montreal>-<variant>/measurements")
+        .default_value(std::string(""));
     try {
         program.parse_args(argc, argv);
     } catch (const std::runtime_error& err) {
         std::cerr << err.what() << std::endl;
         std::cerr << program;
         return 1;
+    }
+
+    // Resolved on every rank from the same argv, so no broadcast is needed.
+    static const char* kVariants[] = {"baseline"};
+    std::string variant;
+    for (const char* v : kVariants) {
+        if (program.get<bool>(v)) {
+            if (!variant.empty()) {
+                std::cerr << "pick one variant, got --" << variant << " and --" << v << std::endl;
+                return 1;
+            }
+            variant = v;
+        }
+    }
+    if (variant.empty()) {
+        variant = "baseline";
+    }
+    std::string measurementsDir = program.get<std::string>("measurements_dir");
+    if (measurementsDir.empty()) {
+        // One folder per launch, named <time>-<variant>, e.g. 202611282357-baseline.
+        // Only rank 0 writes there.
+        // Montreal time without touching the process TZ.
+        const std::chrono::zoned_time now{"America/Toronto",
+                                          std::chrono::floor<std::chrono::minutes>(std::chrono::system_clock::now())};
+        const std::string stamp = std::format("{:%Y%m%d%H%M}", now);
+        const char* home = getenv("HOME");
+        measurementsDir = std::string(home ? home : ".") + "/expirementresult/" + stamp + "-" + variant +
+                          "/measurements";
     }
 
     int pro;
@@ -175,6 +217,9 @@ int main(int argc, char* argv[]) {
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &workerCount);
     workerCount--;
+    if (rank == 0) {
+        std::cout << "variant: " << variant << std::endl;
+    }
 
     bool disableOrderOptimize = program.get<bool>("disableOrderOpt");
     bool pruning = !program.get<bool>("disablePruning");
@@ -651,11 +696,11 @@ int main(int argc, char* argv[]) {
             stats.nprobe = nprobe;
             stats.query_time = search_time;
             // harness: one HSTATS/HPRUNE summary on stdout, and the five
-            // measurement CSVs appended under ./measurements/
+            // measurement CSVs appended under --measurements_dir
             printRunStats(index.lastWorkerStats, nq, search_time, recall);
             writeMeasurements(index.lastWorkerStats, index.stalenessSum, index.stalenessMax,
-                              index.stalenessCount, index.noBoundCount, "harmony", teamCount,
-                              teamSize, nprobe, k, nq, d, search_time, recall);
+                              index.stalenessCount, index.noBoundCount, variant, teamCount,
+                              teamSize, nprobe, k, nq, d, search_time, recall, measurementsDir);
             index.lastWorkerStats.clear();
             stats.faiss_query_time = f_time;
             stats.opt_level = opt_level;
