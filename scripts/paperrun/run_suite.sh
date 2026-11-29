@@ -8,6 +8,8 @@
 #   DATASET    default: every ~/Dataset/<ds> that has origin/<ds>_base.fvecs
 # Each suite gets its own folder ~/expirementresult/<YYYYMMDDHHMM Montreal>-<VARIANT>/,
 # e.g. 202611282357-baseline (a second suite in the same minute gets -2, -3, ...).
+# NOSAVE=1 passes --no_save_index: no index is written to disk, so every run rebuilds it
+# (needed when base + index do not fit on disk, e.g. Tiny5M; slower, results unchanged).
 # ADSampling settings go in ADS_ARGS, e.g. ADS_ARGS="--ads_eps0 1.0" run_suite.sh --adsampling sift
 # Quick check without the full grid: NPS="16" LAYOUTS="2x2" ABL=0 SKEW=0 FAISS=0 run_suite.sh --baseline sift
 VARIANT=baseline
@@ -23,6 +25,8 @@ done
 NPS=${NPS:-"16 32 64 128"}
 LAYOUTS=${LAYOUTS:-"1x4 2x2 4x1"}
 ABL=${ABL:-1}; SKEW=${SKEW:-1}; FAISS=${FAISS:-1}
+NOSAVE=${NOSAVE:-0}
+SAVEFLAG=""; [ "$NOSAVE" = 1 ] && SAVEFLAG="--no_save_index"
 
 BIN=release/bin/query
 LIB=release/lib/libfaiss.so
@@ -37,7 +41,7 @@ LOG=$OUT/logs
 mkdir -p "$LOG"
 cp "$0" "$OUT/run_suite.sh"
 echo "$OUT"
-echo "variant: --$VARIANT $ADS_ARGS | datasets: $DATASETS | nprobes: $NPS | layouts: $LAYOUTS | abl=$ABL skew=$SKEW faiss=$FAISS" | tee "$OUT/config.txt"
+echo "variant: --$VARIANT $ADS_ARGS | datasets: $DATASETS | nprobes: $NPS | layouts: $LAYOUTS | abl=$ABL skew=$SKEW faiss=$FAISS nosave=$NOSAVE" | tee "$OUT/config.txt"
 
 HOSTS=localhost,vdb2,vdb3,vdb4,vdb5
 M="mpirun -n 5 -bind-to none --host $HOSTS"
@@ -59,7 +63,7 @@ fi
 run () {  # every Harmony run of this suite appends to $OUT/measurements/*.csv
   tag=$1; shift
   echo "### $tag  $*"
-  timeout 7200 $M $BIN --benchmarks_path $DATA --k 100 --cache --$VARIANT $ADS_ARGS \
+  timeout 7200 $M $BIN --benchmarks_path $DATA --k 100 --cache $SAVEFLAG --$VARIANT $ADS_ARGS \
       --measurements_dir "$OUT/measurements" "$@" > "$LOG/$tag.log" 2>&1
   echo "exit=$?"
   grep -E "^HSTATS|^HPRUNE" "$LOG/$tag.log"
@@ -80,7 +84,7 @@ for ds in $DATASETS; do
       tag=${ds}_faiss_np$np
       echo "### $tag"
       timeout 7200 mpirun -n 1 $BIN --benchmarks_path $DATA \
-          --dataset $ds --k 100 --cache --nprobes $np --run_faiss > "$LOG/$tag.log" 2>&1
+          --dataset $ds --k 100 --cache $SAVEFLAG --nprobes $np --run_faiss > "$LOG/$tag.log" 2>&1
       echo "exit=$?"; grep -E "Faiss nprobe" "$LOG/$tag.log" | tail -1
     done
     rm -rf "$DATA/$ds/index"   # a large dataset cannot hold the faiss and harmony index at once

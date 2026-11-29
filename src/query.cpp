@@ -76,6 +76,15 @@ int main(int argc, char* argv[]) {
         .help("optimization levels");
     program.add_argument("--train_only").default_value(false).implicit_value(true).help("train only");
     program.add_argument("--cache").default_value(false).implicit_value(true).help("use cached index");
+    // Added for the experiments, not part of the authors' code: skip writing
+    // the index that was just built. The search uses the in-memory index
+    // either way, so results are unchanged; it only saves disk (an index is
+    // about as large as the base set, e.g. 7.7 GB for Tiny5M).
+    program.add_argument("--no_save_index")
+        .default_value(false)
+        .implicit_value(true)
+        .help("do not write a newly built Harmony or Faiss index to disk (search unchanged; --cache then finds "
+              "nothing to load next run)");
     program.add_argument("--sub_nprobe_ratio")
         .default_value(1.0f)
         .help("ratio of the number of subNNs to the number of clusters")
@@ -395,6 +404,11 @@ int main(int argc, char* argv[]) {
 
         bool train_only = program.get<bool>("train_only");
         bool cache = program.get<bool>("cache");
+        bool noSaveIndex = program.get<bool>("no_save_index");
+        if (noSaveIndex && train_only) {
+            std::cerr << "--no_save_index with --train_only would build an index and throw it away" << std::endl;
+            return 1;
+        }
         float sub_nprobe_ratio = program.get<float>("sub_nprobe_ratio");
 
         // std::string inBalanceString = inBalance ? "InBalance" : "";
@@ -589,7 +603,11 @@ int main(int argc, char* argv[]) {
                     double faiss_add_elapsed = warch_faiss.elapsedSeconds(true);
                     std::cout << std::format("add: {:.2f}s", faiss_add_elapsed) << std::endl;
                 }
-                faiss::write_index(index_faiss.get(), faiss_index_path.c_str());
+                if (!noSaveIndex) {
+                    faiss::write_index(index_faiss.get(), faiss_index_path.c_str());
+                } else {
+                    std::cout << "Faiss index not saved (--no_save_index)" << std::endl;
+                }
             } else {
                 if (verbose) {
                     std::cout << std::format("Load faiss index from {}", faiss_index_path) << std::endl;
@@ -703,9 +721,13 @@ int main(int argc, char* argv[]) {
             if (verbose) {
                 std::cout << std::format("Index trained") << std::endl;
             }
-            index.save_index(index_path);
-            if (verbose) {
-                std::cout << std::format("Index saved to {}", index_path) << std::endl;
+            if (!noSaveIndex) {
+                index.save_index(index_path);
+                if (verbose) {
+                    std::cout << std::format("Index saved to {}", index_path) << std::endl;
+                }
+            } else {
+                std::cout << "Index not saved (--no_save_index)" << std::endl;
             }
         }
 
