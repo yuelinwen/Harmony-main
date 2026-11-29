@@ -617,8 +617,33 @@ public:
     // chainPos, so it is called after init() and fillChainPos().
     void setAdsampling(const ads::Config& cfg) {
         adsOn = true;
+        adsSingle = cfg.single;
         adsCheck = cfg.check;
         adsChainDims = info.teamSize * info.block_dim;
+        if (adsSingle) {
+            // --adsampling-single: one look at the first d1 dims of this
+            // worker's slice; no per-block test table.
+            size_t d1 = ads::singleD1(info.block_dim);
+            std::cout << "node " << rank << " adsampling-single: slice " << info.block_dim << "/" << info.d
+                      << ", d1 " << d1 << ", slice scale " << (float)info.block_dim / (float)d1 << std::endl;
+            if (adsCheck) {
+                // ads.single.d1: d1 is the first of 4 parts, remainder included
+                size_t q4 = info.block_dim / 4;
+                bool ok = d1 + 3 * q4 == info.block_dim && d1 >= q4 && d1 <= q4 + 3 && d1 >= 1;
+                ads::workerCheckLine(rank, "ads.single.d1", ok,
+                                     std::format("slice {} -> parts {}+{}+{}+{}", info.block_dim, d1, q4, q4, q4));
+                size_t posBad = 0;
+                for (size_t b = 0; b < info.blockCount; b++) {
+                    bool head = blockSearchOrder.getRecvPrevWorker(info.rankInsideTeam, b) == 0;
+                    bool tail = shouldSendHeap(b);
+                    if (head != (chainPos[b] == 0) || tail != ((size_t)chainPos[b] == info.teamSize - 1)) posBad++;
+                }
+                ads::workerCheckLine(rank, "ads.logic.chainpos", posBad == 0,
+                                     std::format("{} blocks, chainPos disagreeing with the send/receive order {}",
+                                                 info.blockCount, posBad));
+            }
+            return;
+        }
         adsTests.assign(info.blockCount, {});
         for (size_t b = 0; b < info.blockCount; b++) {
             adsTests[b] = ads::buildTests((size_t)chainPos[b] * info.block_dim, info.block_dim, adsChainDims,
@@ -667,6 +692,7 @@ public:
                              std::format("tail blocks not ending on the exact test (d == D, scale 1): {}", tailBad));
     }
     bool adsOn = false;
+    bool adsSingle = false;  // --adsampling-single
     bool adsCheck = false;
     size_t adsChainDims = 0;
     std::vector<std::vector<ads::Test>> adsTests;  // per block

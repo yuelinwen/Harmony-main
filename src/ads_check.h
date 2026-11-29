@@ -249,6 +249,104 @@ inline void checkResult(const Index& index, const float* query, size_t nq, size_
               std::format("{} results, distance off by >1e-4: {}, worst relative error={:.3e}", checked, bad, worst));
 }
 
+// ---- --adsampling-single ----
+// Independent double-precision reference of the single-look rule: walking
+// the chain, each hop adds (B/d1) * (squared distance over the first d1
+// dimensions of its slice) and the candidate is dropped once the total
+// reaches r. Order of slices follows the block's chain.
+inline double singleRefSlice(const float* q, const float* x, size_t blockDim) {
+    size_t d1 = singleD1(blockDim);
+    return (double)blockDim / (double)d1 * sqDist(q, x, d1);
+}
+
+// ads.single.dco: the worker's scanSliceSingle against that reference.
+inline void checkDcoSingle(const Index& index, const float* query, size_t nq, size_t k,
+                           const float* resultDistances, size_t teamSize, size_t blockCount) {
+    size_t D = index.d;
+    size_t blockDim = D / teamSize;
+    std::mt19937_64 gen(777);
+    size_t pairs = 0, rejected = 0, mismatch = 0, borderline = 0, distBad = 0, dimsBad = 0;
+    size_t step = std::max<size_t>(1, nq / 64);
+    for (size_t q = 0; q < nq; q += step) {
+        float r = resultDistances[q * k + k - 1];
+        if (!(r < 1e30f) || r <= 0) continue;
+        const idx_t* probes = index.listidqueries.get() + q * index.nprobe;
+        for (size_t b = 0; b < blockCount; b++) {
+            const auto& order = index.blockSearchOrder.searchedWorkerOrder[b];
+            for (int c = 0; c < 64; c++) {
+                const IVF& list = index.lists[probes[gen() % index.nprobe]];
+                if (list.get_list_size() == 0) continue;
+                const float* x = list.get_candidate_codes(gen() % list.get_list_size());
+                const float* qv = query + q * D;
+                float run = 0;
+                size_t dims = 0, hops = 0;
+                bool ours = false;
+                for (size_t p = 0; p < teamSize && !ours; p++) {
+                    size_t off = (order[p] - 1) * blockDim;
+                    ours = scanSliceSingle(run, qv + off, x + off, blockDim, r, dims, calculatedEuclideanDistance);
+                    hops++;
+                }
+                double est = 0, nearest = 1e300;
+                bool ref = false;
+                size_t refHops = 0;
+                for (size_t p = 0; p < teamSize && !ref; p++) {
+                    size_t off = (order[p] - 1) * blockDim;
+                    est += singleRefSlice(qv + off, x + off, blockDim);
+                    nearest = std::min(nearest, std::abs(est - r) / r);
+                    ref = est >= r;
+                    refHops++;
+                }
+                pairs++;
+                if (ref) rejected++;
+                if (ours != ref) {
+                    mismatch++;
+                    if (nearest < 1e-5) borderline++;
+                } else {
+                    if (!ours && std::abs((double)run - est) > 1e-5 * std::max(est, 1e-12)) distBad++;
+                    if (dims != refHops * singleD1(blockDim)) dimsBad++;  // exactly d1 per hop visited
+                }
+            }
+        }
+    }
+    checkLine("ads.single.dco", pairs > 0 && mismatch == borderline && distBad == 0 && dimsBad == 0,
+              std::format("{} pairs, rejected {:.1f}%, decision mismatches {} (borderline ties {}), "
+                          "accepted-estimate mismatches {}, dims != d1 per hop {}",
+                          pairs, pairs ? 100.0 * rejected / pairs : 0.0, mismatch, borderline, distBad, dimsBad));
+}
+
+// ads.single.result: every returned distance is the single-look estimate
+// summed over all slices (no exact distance anywhere in this variant).
+inline void checkResultSingle(const Index& index, const float* query, size_t nq, size_t k, const float* distances,
+                              const idx_t* labels, size_t teamSize) {
+    size_t D = index.d;
+    size_t blockDim = D / teamSize;
+    size_t maxId = 0;
+    for (size_t c = 0; c < index.nlist; c++)
+        for (size_t i = 0; i < index.lists[c].get_list_size(); i++)
+            maxId = std::max(maxId, index.lists[c].get_candidate_id(i));
+    std::vector<const float*> byId(maxId + 1, nullptr);
+    for (size_t c = 0; c < index.nlist; c++)
+        for (size_t i = 0; i < index.lists[c].get_list_size(); i++)
+            byId[index.lists[c].get_candidate_id(i)] = index.lists[c].get_candidate_codes(i);
+    size_t checked = 0, bad = 0;
+    double worst = 0;
+    for (size_t q = 0; q < nq; q++)
+        for (size_t j = 0; j < k; j++) {
+            idx_t id = labels[q * k + j];
+            if (id < 0 || (size_t)id > maxId || byId[id] == nullptr) continue;
+            double est = 0;
+            for (size_t s = 0; s < teamSize; s++)
+                est += singleRefSlice(query + q * D + s * blockDim, byId[id] + s * blockDim, blockDim);
+            double rel = std::abs(est - distances[q * k + j]) / std::max(est, 1e-12);
+            worst = std::max(worst, rel);
+            if (rel > 1e-4) bad++;
+            checked++;
+        }
+    checkLine("ads.single.result", checked > 0 && bad == 0,
+              std::format("{} results, off the single-look estimate by >1e-4: {}, worst relative error={:.3e}",
+                          checked, bad, worst));
+}
+
 // FNV-1a over a float buffer: rotate_once compares the query buffer against
 // the one right after rotation.
 inline unsigned long long checksum(const float* x, size_t n) {

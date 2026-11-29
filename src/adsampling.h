@@ -95,6 +95,26 @@ inline bool scanSlice(float& run, const float* query, const float* codes, const 
     return false;
 }
 
+// ---- --adsampling-single ----
+// Each worker splits its own slice into 4 parts and looks only at the first,
+// d1 = sliceLen - 3 * floor(sliceLen / 4) dimensions (the remainder goes to
+// d1). Its slice's distance is estimated by scaling that part up,
+// (sliceLen / d1) * partial_d1, and added to the running sum. The rest of
+// the slice is never summed. The running sum (an estimate from here on) is
+// compared to r: >= r is pruned, otherwise forwarded. The chain tail does the
+// same and puts the estimate into the heap.
+inline size_t singleD1(size_t sliceLen) { return sliceLen - 3 * (sliceLen / 4); }
+
+template <typename DistFn>
+inline bool scanSliceSingle(float& run, const float* query, const float* codes, size_t sliceLen, float r,
+                            size_t& dims, DistFn distFn) {
+    const size_t d1 = singleD1(sliceLen);
+    const float scale = (float)sliceLen / (float)d1;
+    run += scale * distFn(query, codes, d1);
+    dims += d1;
+    return run >= r;
+}
+
 // Random orthogonal D x D matrix, row-major: Gaussian entries orthonormalised
 // by Gram-Schmidt (twice, in double), the construction randomized.py uses
 // (np.linalg.qr of a Gaussian). Deterministic for a given seed.
@@ -149,6 +169,7 @@ struct Config {
     size_t deltaD = 32;
     unsigned seed = 0;
     bool cap = false;
+    bool single = false;  // --adsampling-single
     bool check = false;
 };
 

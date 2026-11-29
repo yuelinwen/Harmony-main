@@ -1108,8 +1108,11 @@ void GroupWorker::searchBlock(size_t blockId, size_t groupId) {
                                 // survives carries its exact distance into the heap.
                                 adsCalls++;
                                 float run = distanceBuffer[queryOffset + curDistancePosition];
-                                bool rejected = ads::scanSlice(run, query, codes, adsTests[blockId], info.block_dim,
-                                                               heapTops[q], dims, calculatedEuclideanDistance);
+                                bool rejected = adsSingle
+                                    ? ads::scanSliceSingle(run, query, codes, info.block_dim, heapTops[q], dims,
+                                                           calculatedEuclideanDistance)
+                                    : ads::scanSlice(run, query, codes, adsTests[blockId], info.block_dim,
+                                                     heapTops[q], dims, calculatedEuclideanDistance);
                                 if (rejected) {
                                     distanceBuffer[queryOffset + curDistancePosition] = INFINITY;
                                     pruned++;

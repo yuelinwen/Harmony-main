@@ -179,6 +179,11 @@ int main(int argc, char* argv[]) {
         .help("variant: Harmony with ADSampling (IVF+) as the per-worker distance comparison; group mode only")
         .default_value(false)
         .implicit_value(true);
+    program.add_argument("--adsampling-single")
+        .help("variant: like --adsampling, but each worker looks only at the first quarter (d1) of its slice, "
+              "scales it up to estimate the slice and decides on that; group mode only")
+        .default_value(false)
+        .implicit_value(true);
     program.add_argument("--ads_eps0")
         .help("--adsampling: epsilon0 of the hypothesis test")
         .default_value(2.1f)
@@ -212,7 +217,7 @@ int main(int argc, char* argv[]) {
     }
 
     // Resolved on every rank from the same argv, so no broadcast is needed.
-    static const char* kVariants[] = {"baseline", "adsampling"};
+    static const char* kVariants[] = {"baseline", "adsampling", "adsampling-single"};
     std::string variant;
     for (const char* v : kVariants) {
         if (program.get<bool>(v)) {
@@ -227,13 +232,23 @@ int main(int argc, char* argv[]) {
         variant = "baseline";
     }
     // --adsampling settings, and the combinations it refuses.
-    const bool adsampling = (variant == "adsampling");
+    const bool adsampling = (variant == "adsampling" || variant == "adsampling-single");
     ads::Config adsCfg;
     adsCfg.epsilon0 = program.get<float>("ads_eps0");
     adsCfg.deltaD = program.get<size_t>("ads_delta_d");
     adsCfg.seed = program.get<unsigned>("ads_seed");
     adsCfg.cap = program.get<bool>("ads_cap");
     adsCfg.check = program.get<bool>("ads_check");
+    adsCfg.single = (variant == "adsampling-single");
+    if (adsCfg.single) {
+        for (const char* f : {"--ads_eps0", "--ads_delta_d", "--ads_cap"}) {
+            if (program.is_used(f)) {
+                std::cerr << f << " does not apply to --adsampling-single (it makes one look at d1, no test)"
+                          << std::endl;
+                return 1;
+            }
+        }
+    }
     if (!adsampling) {
         for (const char* f : {"--ads_eps0", "--ads_delta_d", "--ads_seed", "--ads_cap", "--ads_check"}) {
             if (program.is_used(f)) {
@@ -712,7 +727,7 @@ int main(int argc, char* argv[]) {
         if (adsampling) {
             ads::RotateSnapshot snap;
             if (adsCfg.check) {
-                ads::checkRatio(d, adsCfg.epsilon0);
+                if (!adsCfg.single) ads::checkRatio(d, adsCfg.epsilon0);
                 snap = ads::snapshotBeforeRotate(index, query.get(), nq);
                 adsCacheExists = std::filesystem::exists(index_path);
                 if (adsCacheExists) adsCacheTime = std::filesystem::last_write_time(index_path);
@@ -726,9 +741,12 @@ int main(int argc, char* argv[]) {
             adsQueryRotateSec = rotWatch.elapsedSeconds();
             adsRotations++;
             cout << std::format("adsampling: rotated base+centroids in {:.3f}s, {} queries in {:.6f}s (charged to "
-                                "every search); eps0 {} delta_d {} seed {} cap {}",
-                                baseRotateSec, nq, adsQueryRotateSec, adsCfg.epsilon0, adsCfg.deltaD, adsCfg.seed,
-                                adsCfg.cap)
+                                "every search); {} seed {}",
+                                baseRotateSec, nq, adsQueryRotateSec,
+                                adsCfg.single ? std::string("single (d1 = first quarter of each slice)")
+                                              : std::format("eps0 {} delta_d {} cap {}", adsCfg.epsilon0,
+                                                            adsCfg.deltaD, adsCfg.cap),
+                                adsCfg.seed)
                  << endl;
             if (adsCfg.check) {
                 ads::checkRotate(index, query.get(), snap, P);
@@ -792,8 +810,13 @@ int main(int argc, char* argv[]) {
                 if (adsampling) {
                     search_time += adsQueryRotateSec;  // query rotation, charged as in ADSampling-main
                     if (adsCfg.check) {
-                        ads::checkDco(index, query.get(), nq, k, distances, teamSize, blockCount, adsCfg);
-                        ads::checkResult(index, query.get(), nq, k, distances, labels, teamSize);
+                        if (adsCfg.single) {
+                            ads::checkDcoSingle(index, query.get(), nq, k, distances, teamSize, blockCount);
+                            ads::checkResultSingle(index, query.get(), nq, k, distances, labels, teamSize);
+                        } else {
+                            ads::checkDco(index, query.get(), nq, k, distances, teamSize, blockCount, adsCfg);
+                            ads::checkResult(index, query.get(), nq, k, distances, labels, teamSize);
+                        }
                         bool cacheKept = !adsCacheExists ||
                                          std::filesystem::last_write_time(index_path) == adsCacheTime;
                         ads::checkLine("ads.logic.cache", cacheKept,
