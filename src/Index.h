@@ -146,6 +146,19 @@ class Index {
     vector<size_t> ivfCounts;
     std::unique_ptr<idx_t[]> listidqueries;
     double trainTime = 0, addTime = 0, preSearchTime = 0;
+    // ---- measurement harness ----
+    // Filled by postSearch from the workers' own counters; read by query.cpp
+    // once recall is known.
+    std::vector<WorkerStat> lastWorkerStats;
+    // Threshold staleness, one entry per vector-level stage: how much looser
+    // the threshold a team pruned a group against was than the one its own
+    // results supported once it finished.
+    std::vector<float> sentThreshold;
+    std::vector<double> stalenessSum;
+    std::vector<double> stalenessMax;
+    std::vector<long long> stalenessCount;
+    // Queries that reached a stage with no usable bound (previous heap not full).
+    std::vector<long long> noBoundCount;
 };
 
 }  // namespace harmony

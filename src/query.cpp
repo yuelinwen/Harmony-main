@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "measure.h"
 #include "tribase.h"
 #include "utils.h"
 
@@ -38,6 +39,7 @@ int workerMain(int rank, bool cut, Index::SearchMode mode, bool blockSend, bool 
     } else {
         GroupWorker worker;
         worker.init(rank, blockSend);
+        worker.fillChainPos();  // harness: needs blockSearchOrder, so after init
         worker.receiveQuery();
         worker.search(cut, minorCut);
         // node.postSearch();
@@ -648,6 +650,13 @@ int main(int argc, char* argv[]) {
             stats.nlist = nlist;
             stats.nprobe = nprobe;
             stats.query_time = search_time;
+            // harness: one HSTATS/HPRUNE summary on stdout, and the five
+            // measurement CSVs appended under ./measurements/
+            printRunStats(index.lastWorkerStats, nq, search_time, recall);
+            writeMeasurements(index.lastWorkerStats, index.stalenessSum, index.stalenessMax,
+                              index.stalenessCount, index.noBoundCount, "harmony", teamCount,
+                              teamSize, nprobe, k, nq, d, search_time, recall);
+            index.lastWorkerStats.clear();
             stats.faiss_query_time = f_time;
             stats.opt_level = opt_level;
             stats.recall = recall;

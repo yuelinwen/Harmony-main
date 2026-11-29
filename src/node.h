@@ -13,6 +13,7 @@
 #include "heap.hpp"
 #include "IVFScan.hpp"
 #include "order.h"
+#include "runstats.h"
 
 namespace harmony {
 
@@ -583,6 +584,42 @@ public:
             MPI_Send(skipRates.data(), info.blockCount, MPI_DOUBLE, 0, 0, MPI_COMM_WORLD); 
         }
     }
+
+    // ---- measurement harness ----
+    // Where this worker sits in each block's relay chain, 0-based. It is per
+    // block, not per worker, because order.h staggers the chain: this worker
+    // is first for one block and last for another. Needs blockSearchOrder,
+    // so it is called after init().
+    void fillChainPos() {
+        chainPos.assign(info.blockCount, 0);
+        for (size_t block = 0; block < info.blockCount; block++) {
+            const auto& chain = blockSearchOrder.searchedWorkerOrder[block];
+            for (size_t i = 0; i < chain.size(); i++) {
+                if ((size_t)chain[i] == info.rankInsideTeam) {
+                    chainPos[block] = (int)i;
+                    break;
+                }
+            }
+        }
+    }
+    int chainBucket(size_t blockId) const {
+        int pos = chainPos[blockId];
+        return (pos >= kMaxChainPos) ? kMaxChainPos - 1 : pos;
+    }
+    std::vector<int> chainPos;
+    // Split by chain position. skip = arrived already INFINITY (killed by a
+    // predecessor), pruned = killed by this hop, so alive leaving hop p is
+    // compare - skip - pruned.
+    long long skipByPos[kMaxChainPos] = {0};
+    long long compareByPos[kMaxChainPos] = {0};
+    long long prunedByPos[kMaxChainPos] = {0};
+    // Dimensions this worker really summed.
+    long long dimsEvalByPos[kMaxChainPos] = {0};
+    // Partial distances forwarded to the next worker, and the top-k heap the
+    // chain tail sends to the master instead (not a forward).
+    long long bytesByPos[kMaxChainPos] = {0};
+    long long heapBytesByPos[kMaxChainPos] = {0};
+    long long bytesFwd = 0;
 
     idx_t totalSkip = 0;
     idx_t totalCompare = 0;
