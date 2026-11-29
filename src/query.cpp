@@ -14,6 +14,8 @@
 #include <string>
 #include <vector>
 
+#include "ads_check.h"
+#include "adsampling.h"
 #include "measure.h"
 #include "tribase.h"
 #include "utils.h"
@@ -26,7 +28,8 @@ bool str_lower_equal(const std::string& a, const std::string& b) {
                       [](char a, char b) { return std::tolower(a) == std::tolower(b); });
 }
 
-int workerMain(int rank, bool cut, Index::SearchMode mode, bool blockSend, bool minorCut) {
+int workerMain(int rank, bool cut, Index::SearchMode mode, bool blockSend, bool minorCut,
+               const ads::Config* adsCfg) {
     if (mode == Index::SearchMode::DIVIDE_IVF) {
         BaseWorker worker;
         worker.init(rank);
@@ -41,6 +44,9 @@ int workerMain(int rank, bool cut, Index::SearchMode mode, bool blockSend, bool 
         GroupWorker worker;
         worker.init(rank, blockSend);
         worker.fillChainPos();  // harness: needs blockSearchOrder, so after init
+        if (adsCfg != nullptr) {
+            worker.setAdsampling(*adsCfg);  // --adsampling: needs info and chainPos
+        }
         worker.receiveQuery();
         worker.search(cut, minorCut);
         // node.postSearch();
@@ -169,6 +175,30 @@ int main(int argc, char* argv[]) {
               "the default when no variant flag is given")
         .default_value(false)
         .implicit_value(true);
+    program.add_argument("--adsampling")
+        .help("variant: Harmony with ADSampling (IVF+) as the per-worker distance comparison; group mode only")
+        .default_value(false)
+        .implicit_value(true);
+    program.add_argument("--ads_eps0")
+        .help("--adsampling: epsilon0 of the hypothesis test")
+        .default_value(2.1f)
+        .scan<'f', float>();
+    program.add_argument("--ads_delta_d")
+        .help("--adsampling: dimensions between two tests (delta_d)")
+        .default_value(32ul)
+        .action([](const std::string& value) -> size_t { return std::stoul(value); });
+    program.add_argument("--ads_seed")
+        .help("--adsampling: seed of the random orthogonal rotation")
+        .default_value(0u)
+        .scan<'u', unsigned>();
+    program.add_argument("--ads_cap")
+        .help("--adsampling: cap the test scale at 1, i.e. r * min(ratio, 1); same verdicts, possibly earlier")
+        .default_value(false)
+        .implicit_value(true);
+    program.add_argument("--ads_check")
+        .help("--adsampling: run the correctness checks (prints CHECK lines; never use for timed runs)")
+        .default_value(false)
+        .implicit_value(true);
     program.add_argument("--measurements_dir")
         .help("folder the measurement CSVs are appended to (added for the experiments); default "
               "~/expirementresult/<YYYYMMDDHHMM Montreal>-<variant>/measurements")
@@ -182,7 +212,7 @@ int main(int argc, char* argv[]) {
     }
 
     // Resolved on every rank from the same argv, so no broadcast is needed.
-    static const char* kVariants[] = {"baseline"};
+    static const char* kVariants[] = {"baseline", "adsampling"};
     std::string variant;
     for (const char* v : kVariants) {
         if (program.get<bool>(v)) {
@@ -195,6 +225,35 @@ int main(int argc, char* argv[]) {
     }
     if (variant.empty()) {
         variant = "baseline";
+    }
+    // --adsampling settings, and the combinations it refuses.
+    const bool adsampling = (variant == "adsampling");
+    ads::Config adsCfg;
+    adsCfg.epsilon0 = program.get<float>("ads_eps0");
+    adsCfg.deltaD = program.get<size_t>("ads_delta_d");
+    adsCfg.seed = program.get<unsigned>("ads_seed");
+    adsCfg.cap = program.get<bool>("ads_cap");
+    adsCfg.check = program.get<bool>("ads_check");
+    if (!adsampling) {
+        for (const char* f : {"--ads_eps0", "--ads_delta_d", "--ads_seed", "--ads_cap", "--ads_check"}) {
+            if (program.is_used(f)) {
+                std::cerr << f << " only applies to --adsampling" << std::endl;
+                return 1;
+            }
+        }
+    } else {
+        if (program.get<std::string>("--mode") != "group") {
+            std::cerr << "--adsampling needs --mode group: only the group search runs the per-worker DCO" << std::endl;
+            return 1;
+        }
+        if (program.get<bool>("minorCut")) {
+            std::cerr << "--adsampling and --minorCut both test inside a slice; pick one" << std::endl;
+            return 1;
+        }
+        if (adsCfg.deltaD == 0 || !(adsCfg.epsilon0 >= 0.0f)) {
+            std::cerr << "--ads_delta_d must be > 0 and --ads_eps0 >= 0" << std::endl;
+            return 1;
+        }
     }
     std::string measurementsDir = program.get<std::string>("measurements_dir");
     if (measurementsDir.empty()) {
@@ -276,7 +335,7 @@ int main(int argc, char* argv[]) {
     if (rank != 0) {
         if (!run_faiss) {
             MPI_Barrier(MPI_COMM_WORLD);
-            workerMain(rank, pruning, searchMode, blockSend, minorCut);
+            workerMain(rank, pruning, searchMode, blockSend, minorCut, adsampling ? &adsCfg : nullptr);
         }
     } else {
 
@@ -639,6 +698,44 @@ int main(int argc, char* argv[]) {
             return 0;
         }
 
+        // --adsampling: one random orthogonal rotation of base vectors,
+        // centroids and queries, after the index is built or loaded and saved
+        // (the cache on disk stays unrotated) and before any search, so the
+        // warm-up and the slices sent to the workers are all rotated. The
+        // query rotation is timed and charged to every search, as
+        // ADSampling-main charges rotation_time per query.
+        double adsQueryRotateSec = 0;
+        unsigned long long adsQueryChecksum = 0;
+        int adsRotations = 0;
+        std::filesystem::file_time_type adsCacheTime{};
+        bool adsCacheExists = false;
+        if (adsampling) {
+            ads::RotateSnapshot snap;
+            if (adsCfg.check) {
+                ads::checkRatio(d, adsCfg.epsilon0);
+                snap = ads::snapshotBeforeRotate(index, query.get(), nq);
+                adsCacheExists = std::filesystem::exists(index_path);
+                if (adsCacheExists) adsCacheTime = std::filesystem::last_write_time(index_path);
+            }
+            Stopwatch rotWatch;
+            std::vector<float> P = ads::randomOrthogonal(d, adsCfg.seed);
+            index.rotate(P);
+            double baseRotateSec = rotWatch.elapsedSeconds();
+            rotWatch.reset();
+            ads::rotateRows(query.get(), nq, d, P);
+            adsQueryRotateSec = rotWatch.elapsedSeconds();
+            adsRotations++;
+            cout << std::format("adsampling: rotated base+centroids in {:.3f}s, {} queries in {:.6f}s (charged to "
+                                "every search); eps0 {} delta_d {} seed {} cap {}",
+                                baseRotateSec, nq, adsQueryRotateSec, adsCfg.epsilon0, adsCfg.deltaD, adsCfg.seed,
+                                adsCfg.cap)
+                 << endl;
+            if (adsCfg.check) {
+                ads::checkRotate(index, query.get(), snap, P);
+                adsQueryChecksum = ads::checksum(query.get(), nq * d);
+            }
+        }
+
         auto doSearch = [&](auto nprobe, auto opt_level, auto ratio, auto early_stop_flag, auto f_time,
                             float* distances, idx_t* labels, Index::Param* param) -> Stats {
             auto path = std::format("{}/{}/index/index_nlist_{}_{}.index", benchmarks_path, dataset, nlist,
@@ -674,6 +771,14 @@ int main(int argc, char* argv[]) {
                 search_time = stopwatch.elapsedSeconds();
 
             } else {
+                if (adsampling && adsCfg.check) {
+                    // ads.logic.rotate_once: the queries every search sees are
+                    // the ones rotated once above, never rotated again.
+                    bool same = ads::checksum(query.get(), nq * d) == adsQueryChecksum;
+                    ads::checkLine("ads.logic.rotate_once", adsRotations == 1 && same,
+                                   std::format("rotations {}, query buffer unchanged since rotation: {}",
+                                               adsRotations, same));
+                }
                 index.preSearch(nb, workerCount, blockCount, warmUpSearchList, warmUpSearchListSize, param, path);
                 if (loop > 1) {
                     index.search(nq, query.get(), k, distances, labels, ratio);
@@ -684,6 +789,17 @@ int main(int argc, char* argv[]) {
                 }
                 search_time = stopwatch.elapsedSeconds() / loop;
                 index.postSearch();
+                if (adsampling) {
+                    search_time += adsQueryRotateSec;  // query rotation, charged as in ADSampling-main
+                    if (adsCfg.check) {
+                        ads::checkDco(index, query.get(), nq, k, distances, teamSize, blockCount, adsCfg);
+                        ads::checkResult(index, query.get(), nq, k, distances, labels, teamSize);
+                        bool cacheKept = !adsCacheExists ||
+                                         std::filesystem::last_write_time(index_path) == adsCacheTime;
+                        ads::checkLine("ads.logic.cache", cacheKept,
+                                       std::format("index cache on disk untouched by the rotation: {}", cacheKept));
+                    }
+                }
             }
 
             float recall =

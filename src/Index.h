@@ -89,6 +89,10 @@ class Index {
    
     void preSearch(size_t nb, size_t workerCount, size_t blockCount, size_t warmUpSearchList, size_t warmUpSearchListSize, Param* param, std::string path);
     void postSearch();
+    // ADSampling (--adsampling only): rotate every base vector and centroid by
+    // the same orthogonal P, X <- X * P. Distances, norms and nearest clusters
+    // are unchanged; only which dimensions reach which worker changes.
+    void rotate(const std::vector<float>& P);
     // Declare other search-related methods
     std::unique_ptr<IVFScanBase> get_scanner(MetricType metric, OptLevel opt_level, size_t k, EdgeDevice edge_device_enabled = EdgeDevice::EDGEDEVIVE_DISABLED);
 

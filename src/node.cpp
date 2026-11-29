@@ -864,6 +864,14 @@ void GroupWorker::search(bool cut, bool minorCut) {
         stat.bytesByPos[p] = bytesByPos[p];
         stat.heapBytesByPos[p] = heapBytesByPos[p];
     }
+    if (adsOn && adsCheck) {
+        ads::workerCheckLine(rank, "ads.logic.branch", adsBlocks > 0 && adsBranchBad == 0,
+                             std::format("{} blocks, blocks where a live candidate missed the ADSampling branch {}",
+                                         adsBlocks, adsBranchBad));
+        ads::workerCheckLine(rank, "ads.logic.forward", adsBlocks > 0 && adsForwardBad == 0,
+                             std::format("{} blocks, forwarded INFINITY count != skip+pruned in {}", adsBlocks,
+                                         adsForwardBad));
+    }
     gatherWorkerStats(stat, (int)rank, (int)info.workerCount + 1);
 }
 size_t GroupWorker::getSender(idx_t groupId, idx_t blockId) {
@@ -1060,9 +1068,10 @@ void GroupWorker::searchBlock(size_t blockId, size_t groupId) {
     size_t skip = 0;
     size_t pruned = 0;  // harness: killed by this hop, as opposed to arriving dead
     size_t dims = 0;    // harness: dimensions actually summed
+    size_t adsCalls = 0;  // --adsampling: live candidates the ADSampling branch tested
 
     size_t nt = std::min(static_cast<size_t>(omp_get_max_threads()), blockSize);
-#pragma omp parallel for reduction(+:skip,pruned,dims)
+#pragma omp parallel for reduction(+:skip,pruned,dims,adsCalls)
     for (size_t q = queryStart; q < queryStart + blockSize; q++) {
         size_t queryOffset =
             queryCompareSizePreSum[q] - queryCompareSizePreSum[queryStart];  // Offset for storing the result of query q
@@ -1090,7 +1099,30 @@ void GroupWorker::searchBlock(size_t blockId, size_t groupId) {
                             skip++;
                         } else {
 
-                            if(minorCut) {
+                            if(adsOn) {
+                                // ADSampling (--adsampling only): this worker's part of
+                                // the DCO, tested at every delta_d boundary inside the
+                                // slice against r * ratio(D, d). Rejected -> INFINITY,
+                                // forwarded like any pruned candidate. At the chain
+                                // tail the last test is d == D with scale 1, so what
+                                // survives carries its exact distance into the heap.
+                                adsCalls++;
+                                float run = distanceBuffer[queryOffset + curDistancePosition];
+                                bool rejected = ads::scanSlice(run, query, codes, adsTests[blockId], info.block_dim,
+                                                               heapTops[q], dims, calculatedEuclideanDistance);
+                                if (rejected) {
+                                    distanceBuffer[queryOffset + curDistancePosition] = INFINITY;
+                                    pruned++;
+                                } else {
+                                    distanceBuffer[queryOffset + curDistancePosition] = run;
+                                    if(shouldSendHeap(blockId)) {
+                                        if (run < simi[0]) {
+                                            heap_replace_top<METRIC_L2>(k, simi, idxi, run, index->lists[ivfId].get_candidate_id()[v]);
+                                        }
+                                    }
+                                }
+
+                            } else if(minorCut) {
 
                                 float dis = distanceBuffer[queryOffset + curDistancePosition];
                                 auto candicate = codes;
@@ -1205,6 +1237,25 @@ void GroupWorker::searchBlock(size_t blockId, size_t groupId) {
     prunedByPos[pos] += (long long)pruned;
     compareByPos[pos] += (long long)totalQueryCompareSize;
     dimsEvalByPos[pos] += (long long)dims;
+
+    // --ads_check (adsampling only): every live candidate went through the
+    // ADSampling branch, and what is about to be forwarded carries exactly
+    // skip + pruned INFINITY entries.
+    if (adsOn && adsCheck && cut) {
+        adsBlocks++;
+        if ((long long)adsCalls != (long long)totalQueryCompareSize - (long long)skip) {
+            adsBranchBad++;
+        }
+        if (!shouldSendHeap(blockId)) {
+            long long inf = 0;
+            for (idx_t i = 0; i < totalQueryCompareSize; i++) {
+                if (distanceBuffer[i] == INFINITY) inf++;  // same test the search uses (-Ofast folds isinf)
+            }
+            if (inf != (long long)(skip + pruned)) {
+                adsForwardBad++;
+            }
+        }
+    }
 
     // Print that the data transmission for this block is starting
     uniWatch.print(

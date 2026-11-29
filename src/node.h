@@ -14,6 +14,7 @@
 #include "IVFScan.hpp"
 #include "order.h"
 #include "runstats.h"
+#include "adsampling.h"
 
 namespace harmony {
 
@@ -606,6 +607,73 @@ public:
         int pos = chainPos[blockId];
         return (pos >= kMaxChainPos) ? kMaxChainPos - 1 : pos;
     }
+
+    // ---- ADSampling (--adsampling only; added for the experiments) ----
+    // Builds, per block, the tests this worker makes on its slice. d (the
+    // dimensions summed so far) is per block, not per worker: order.h staggers
+    // the chain, so this worker is chain head for one block and tail for
+    // another. D is what the chain actually sums, teamSize * block_dim, which
+    // is less than info.d when teamSize does not divide d. Needs info and
+    // chainPos, so it is called after init() and fillChainPos().
+    void setAdsampling(const ads::Config& cfg) {
+        adsOn = true;
+        adsCheck = cfg.check;
+        adsChainDims = info.teamSize * info.block_dim;
+        adsTests.assign(info.blockCount, {});
+        for (size_t b = 0; b < info.blockCount; b++) {
+            adsTests[b] = ads::buildTests((size_t)chainPos[b] * info.block_dim, info.block_dim, adsChainDims,
+                                          cfg.deltaD, cfg.epsilon0, cfg.cap);
+        }
+        std::cout << "node " << rank << " adsampling: slice " << info.block_dim << "/" << info.d << ", D(chain) "
+                  << adsChainDims << ", eps0 " << cfg.epsilon0 << ", delta_d " << cfg.deltaD
+                  << (cfg.cap ? ", cap min(ratio,1)" : "") << std::endl;
+        if (!adsCheck) {
+            return;
+        }
+        // ads.scale: every test sits at a global multiple of delta_d or at D,
+        // and its scale is ratio(D, d) for that d (min(ratio, 1) and never
+        // above 1 under --ads_cap); the chain tail's last test is at d == D
+        // with scale exactly 1.
+        // ads.logic.chainpos: chainPos agrees with the data flow -- 0 exactly
+        // when nothing is received from a predecessor, teamSize-1 exactly when
+        // this worker sends the heap to the master.
+        // ads.logic.tail: the tail ends on the exact test.
+        size_t scaleBad = 0, posBad = 0, tailBad = 0;
+        for (size_t b = 0; b < info.blockCount; b++) {
+            size_t before = (size_t)chainPos[b] * info.block_dim;
+            for (const ads::Test& t : adsTests[b]) {
+                size_t g = before + t.end;
+                if (!(g % cfg.deltaD == 0 || g == adsChainDims) ||
+                    t.scale != ads::scaleAt(adsChainDims, g, cfg.epsilon0, cfg.cap) || (cfg.cap && t.scale > 1.0f)) {
+                    scaleBad++;
+                }
+            }
+            bool head = blockSearchOrder.getRecvPrevWorker(info.rankInsideTeam, b) == 0;
+            bool tail = shouldSendHeap(b);
+            if (head != (chainPos[b] == 0) || tail != ((size_t)chainPos[b] == info.teamSize - 1)) {
+                posBad++;
+            }
+            if (tail && (adsTests[b].empty() || adsTests[b].back().end != info.block_dim ||
+                         adsTests[b].back().scale != 1.0f || before + info.block_dim != adsChainDims)) {
+                tailBad++;
+            }
+        }
+        ads::workerCheckLine(rank, "ads.scale", scaleBad == 0,
+                             std::format("{} blocks, bad tests {}", info.blockCount, scaleBad));
+        ads::workerCheckLine(rank, "ads.logic.chainpos", posBad == 0,
+                             std::format("{} blocks, chainPos disagreeing with the send/receive order {}",
+                                    info.blockCount, posBad));
+        ads::workerCheckLine(rank, "ads.logic.tail", tailBad == 0,
+                             std::format("tail blocks not ending on the exact test (d == D, scale 1): {}", tailBad));
+    }
+    bool adsOn = false;
+    bool adsCheck = false;
+    size_t adsChainDims = 0;
+    std::vector<std::vector<ads::Test>> adsTests;  // per block
+    // --ads_check counters, reported at the end of search()
+    long long adsForwardBad = 0;  // blocks whose forwarded INFINITY count != skip + pruned
+    long long adsBranchBad = 0;   // blocks where the ADSampling branch did not see every live candidate
+    long long adsBlocks = 0;
     std::vector<int> chainPos;
     // Split by chain position. skip = arrived already INFINITY (killed by a
     // predecessor), pruned = killed by this hop, so alive leaving hop p is

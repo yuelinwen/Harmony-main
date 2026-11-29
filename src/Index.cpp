@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "IVF.h"
+#include "adsampling.h"
 #include "IVFScan.hpp"
 #include "heap.hpp"
 
@@ -332,6 +333,16 @@ void Index::preSearch(size_t nb, size_t workerCount, size_t blockCount, size_t w
 
     uniWatch = MyStopWatch(true, "masterUniWatch", CRAN);
     uniWatch.print("master cross barrier");
+}
+
+void Index::rotate(const std::vector<float>& P) {
+    for (size_t listId = 0; listId < nlist; listId++) {
+        IVF& list = lists[listId];
+        if (list.get_list_size() > 0) {
+            ads::rotateRows(list.candidate_codes.get(), list.get_list_size(), d, P);
+        }
+    }
+    ads::rotateRows(centroid_codes.get(), nlist, d, P);
 }
 
 void Index::postSearch() {

@@ -8,6 +8,7 @@
 #   DATASET    default: every ~/Dataset/<ds> that has origin/<ds>_base.fvecs
 # Each suite gets its own folder ~/expirementresult/<YYYYMMDDHHMM Montreal>-<VARIANT>/,
 # e.g. 202611282357-baseline (a second suite in the same minute gets -2, -3, ...).
+# ADSampling settings go in ADS_ARGS, e.g. ADS_ARGS="--ads_eps0 1.0" run_suite.sh --adsampling sift
 # Quick check without the full grid: NPS="16" LAYOUTS="2x2" ABL=0 SKEW=0 FAISS=0 run_suite.sh --baseline sift
 VARIANT=baseline
 if [ "${1#--}" != "$1" ]; then VARIANT=${1#--}; shift; fi
@@ -36,7 +37,7 @@ LOG=$OUT/logs
 mkdir -p "$LOG"
 cp "$0" "$OUT/run_suite.sh"
 echo "$OUT"
-echo "variant: --$VARIANT | datasets: $DATASETS | nprobes: $NPS | layouts: $LAYOUTS | abl=$ABL skew=$SKEW faiss=$FAISS" | tee "$OUT/config.txt"
+echo "variant: --$VARIANT $ADS_ARGS | datasets: $DATASETS | nprobes: $NPS | layouts: $LAYOUTS | abl=$ABL skew=$SKEW faiss=$FAISS" | tee "$OUT/config.txt"
 
 HOSTS=localhost,vdb2,vdb3,vdb4,vdb5
 M="mpirun -n 5 -bind-to none --host $HOSTS"
@@ -58,7 +59,7 @@ fi
 run () {  # every Harmony run of this suite appends to $OUT/measurements/*.csv
   tag=$1; shift
   echo "### $tag  $*"
-  timeout 7200 $M $BIN --benchmarks_path $DATA --k 100 --cache --$VARIANT \
+  timeout 7200 $M $BIN --benchmarks_path $DATA --k 100 --cache --$VARIANT $ADS_ARGS \
       --measurements_dir "$OUT/measurements" "$@" > "$LOG/$tag.log" 2>&1
   echo "exit=$?"
   grep -E "^HSTATS|^HPRUNE" "$LOG/$tag.log"
