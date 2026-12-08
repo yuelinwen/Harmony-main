@@ -85,6 +85,15 @@ int main(int argc, char* argv[]) {
         .implicit_value(true)
         .help("do not write a newly built Harmony or Faiss index to disk (search unchanged; --cache then finds "
               "nothing to load next run)");
+    // Workers allocate (and zero) their distance buffers for presumeNq = 10000
+    // queries whatever the real query count, so large nb * nprobe runs out of
+    // memory (GloVe 2.2M, nprobe >= ~240 on 29 GB). This lowers the constant;
+    // a guard aborts if a block would not fit. Search logic is unchanged.
+    program.add_argument("--presume_nq")
+        .default_value(0)
+        .scan<'i', int>()
+        .help("size worker buffers for this many queries instead of the authors' 10000 (0 = keep 10000); "
+              "must be >= the query count");
     program.add_argument("--sub_nprobe_ratio")
         .default_value(1.0f)
         .help("ratio of the number of subNNs to the number of clusters")
@@ -225,6 +234,14 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    if (int p = program.get<int>("presume_nq"); p != 0) {
+        if (p < 0) {
+            std::cerr << "--presume_nq must be positive" << std::endl;
+            return 1;
+        }
+        presumeNq = p;
+        presumeNqOverridden = true;
+    }
     // Resolved on every rank from the same argv, so no broadcast is needed.
     static const char* kVariants[] = {"baseline", "adsampling", "adsampling-single"};
     std::string variant;

@@ -22,7 +22,10 @@ class Index;
 
 using namespace std;
 
-const int presumeNq = 10000;
+// The authors' constant 10000. --presume_nq lowers it at start-up (every
+// rank parses the same argv); buffers are then sized for that many queries.
+inline int presumeNq = 10000;
+inline bool presumeNqOverridden = false;
 
 class Worker {
 private:

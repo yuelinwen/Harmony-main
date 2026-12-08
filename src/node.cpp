@@ -743,6 +743,11 @@ void GroupWorker::init(int rank, bool blockSend) {
             distancesForBlocks[i][j] = std::make_unique<float[]>(blockDistancesSize);
         }
     }
+    if (presumeNqOverridden) {
+        cout << format("presume_nq {}: {} distance buffers of {} floats ({:.2f} GB)", presumeNq,
+                       info.groupCount * info.blockCount, blockDistancesSize,
+                       info.groupCount * info.blockCount * blockDistancesSize * 4.0 / 1e9) << endl;
+    }
 
 
     disRequests = vector<vector<MPI_Request>>(info.blockCount);
@@ -901,6 +906,12 @@ void GroupWorker::searchGroup(idx_t groupId)
     for (size_t blockId = 0; blockId < info.blockCount; blockId++) {
         size_t sender = getSender(groupId, blockId);
         if(sender != 0) {
+            if (presumeNqOverridden && getBlockQueryCompareSize(groupId, blockId) > (idx_t)blockDistancesSize) {
+                cerr << format("--presume_nq {} too small: group {} block {} needs {} floats, buffer holds {}",
+                               presumeNq, groupId, blockId, getBlockQueryCompareSize(groupId, blockId),
+                               blockDistancesSize) << endl;
+                MPI_Abort(MPI_COMM_WORLD, 1);
+            }
             MPI_Irecv(distancesForBlocks[groupId][blockId].get(), getBlockQueryCompareSize(groupId, blockId), MPI_FLOAT, sender, getTag(groupId, blockId, info.blockCount), MPI_COMM_WORLD, &disRequests[blockId][0]);
             // MPI_Irecv(distanceBufferPool->getBuffer(blockId), getTotalQueryCompareSize(blockId), MPI_FLOAT, sender, blockId, MPI_COMM_WORLD, &disRequests[blockId]);
             // bool suc = distanceBufferPool->IRecv(blockId, getTotalQueryCompareSize(blockId), sender, disRequests[blockId]);

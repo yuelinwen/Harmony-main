@@ -1,6 +1,6 @@
-"""Pick the 30 nprobe values of one (dataset, k) from a Faiss pilot log.
+"""Pick the 15 nprobe values of one (dataset, k) from a Faiss pilot log.
 
-usage: pick_nprobes.py PILOT_LOG NLIST OUT_FILE [N=30]
+usage: pick_nprobes.py PILOT_LOG NLIST OUT_FILE [N=15]
 The pilot log has lines "Faiss nprobe: P time: T recall: R ...". Faiss IVF
 with nlist = sqrt(N) recalls the same as Harmony's exact search (sift np16:
 0.8711 vs 0.8718), so its curve tells where recall crosses 80% and ~100%.
@@ -13,7 +13,7 @@ import re
 import sys
 
 log, nlist, out = sys.argv[1], int(sys.argv[2]), sys.argv[3]
-N = int(sys.argv[4]) if len(sys.argv) > 4 else 30
+N = int(sys.argv[4]) if len(sys.argv) > 4 else 15
 pts = sorted({int(p): float(r) for p, r in
               re.findall(r"Faiss nprobe: (\d+) time: [\d.e+-]+ recall: ([\d.]+)", open(log).read())}.items())
 assert len(pts) >= 3, "pilot log has too few points"

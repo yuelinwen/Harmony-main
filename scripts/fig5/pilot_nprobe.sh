@@ -1,6 +1,6 @@
 #!/bin/bash
 # Faiss pilot: recall vs nprobe for each dataset and k (one process, one index
-# build each, nothing saved to disk), then pick 30 nprobes per (dataset, k)
+# build each, nothing saved to disk), then pick 15 nprobes per (dataset, k)
 # into ~/Dataset/<ds>/result/nprobes_k<k>.txt for run_fig5.sh.
 # usage: pilot_nprobe.sh DATASET [DATASET ...]
 cd ~/Harmony-main || exit 1

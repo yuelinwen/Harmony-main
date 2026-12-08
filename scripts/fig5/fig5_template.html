@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Harmony Time-Accuracy</title>
+<style>
+/* Paper-figure look (seaborn "darkgrid"): gray panel, white grid, colored lines with markers. */
+.viz-root {
+  color-scheme: light;
+  --page: #ffffff;
+  --panel: #eaeaf2;
+  --grid: #ffffff;
+  --text-primary: #1a1a1a;
+  --text-secondary: #3d3d3d;
+  --text-muted: #6b6b6b;
+  --legend-bg: #f2f2f6;
+  --legend-border: #d7d7df;
+  --series-1: #2a78d6;
+  --series-2: #eb6834;
+  --series-3: #1baf7a;
+  --series-4: #c98500;
+  --series-5: #d55181;
+  --series-6: #008300;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root {
+    color-scheme: dark;
+    --page: #121211; --panel: #222226; --grid: #34343a;
+    --text-primary: #f0efec; --text-secondary: #c3c2b7; --text-muted: #8f8e86;
+    --legend-bg: #1c1c20; --legend-border: #3a3a40;
+    --series-1: #3987e5; --series-2: #d95926; --series-3: #199e70; --series-4: #c98500; --series-5: #d55181; --series-6: #0ca30c;
+  }
+}
+:root[data-theme="dark"] .viz-root {
+  color-scheme: dark;
+  --page: #121211; --panel: #222226; --grid: #34343a;
+  --text-primary: #f0efec; --text-secondary: #c3c2b7; --text-muted: #8f8e86;
+  --legend-bg: #1c1c20; --legend-border: #3a3a40;
+  --series-1: #3987e5; --series-2: #d95926; --series-3: #199e70; --series-4: #c98500; --series-5: #d55181; --series-6: #0ca30c;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body.viz-root { background: var(--page); color: var(--text-primary);
+  font: 14px/1.45 "DejaVu Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+main { max-width: 1280px; margin: 0 auto; padding: 20px 16px 40px; }
+h1 { font-size: 18px; margin: 0 0 4px; }
+.sub { color: var(--text-secondary); margin: 0 0 14px; font-size: 13px; }
+.legend { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px 22px; padding: 6px 14px;
+  background: var(--legend-bg); border: 1px solid var(--legend-border); border-radius: 4px; margin: 0 auto 14px; width: fit-content; max-width: 100%; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; color: var(--text-primary); }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 720px)); justify-content: center; gap: 8px 14px; }
+.panel h2 { font-size: 14px; font-weight: 500; margin: 0; text-align: center; }
+.panel .note { font-size: 11px; color: var(--text-muted); text-align: center; min-height: 15px; }
+svg text { fill: var(--text-primary); font-size: 11px; }
+svg text.axis-label { font-size: 12px; }
+.tip { position: fixed; pointer-events: none; background: var(--page); color: var(--text-primary);
+  border: 1px solid var(--legend-border); border-radius: 6px; padding: 6px 8px; font-size: 12px; line-height: 1.4;
+  box-shadow: 0 2px 8px rgba(0,0,0,.18); display: none; z-index: 9; white-space: nowrap; }
+details { margin-top: 18px; border: 1px solid var(--legend-border); border-radius: 6px; padding: 8px 12px; }
+summary { cursor: pointer; font-weight: 600; }
+.tablewrap { overflow-x: auto; }
+table { border-collapse: collapse; font-size: 12px; margin-top: 8px; width: 100%; }
+th, td { text-align: right; padding: 3px 8px; border-bottom: 1px solid var(--legend-border); white-space: nowrap; }
+th:nth-child(-n+3), td:nth-child(-n+3) { text-align: left; }
+th { color: var(--text-secondary); font-weight: 600; }
+.fixed { margin-top: 22px; }
+.fixed h2 { font-size: 16px; margin: 0 0 4px; }
+.seg { display: inline-flex; border: 1px solid var(--legend-border); border-radius: 6px; overflow: hidden; margin-bottom: 4px; }
+.seg button { font: inherit; font-size: 13px; padding: 5px 14px; border: 0; background: var(--page); color: var(--text-primary); cursor: pointer; }
+.seg button + button { border-left: 1px solid var(--legend-border); }
+.seg button[aria-selected="true"] { background: var(--legend-bg); font-weight: 600; }
+#fixed td.na { color: var(--text-muted); }
+#fixed td.best { font-weight: 700; }
+#fixed .sw { display: inline-block; width: 10px; height: 3px; vertical-align: middle; margin-right: 5px; border-radius: 2px; }
+</style>
+</head>
+<body class="viz-root">
+<main>
+  <h1>Time-Accuracy Tradeoff (Harmony, IVF)</h1>
+  <p class="sub" id="sub"></p>
+  <div class="legend" id="legend"></div>
+  <div class="grid" id="grid"></div>
+  <section class="fixed">
+    <h2>QPS at a fixed recall</h2>
+    <p class="sub">Each curve is interpolated (log QPS, linear in recall) between the two runs that bracket the target recall.
+      Cells show QPS and, in brackets, the speed-up over Harmony (hybrid 2&times;2) at the same recall.
+      &ldquo;not reached&rdquo; = the curve never gets there; nothing is extrapolated. Datasets are sorted by dimension.</p>
+    <div class="seg" id="seg" role="tablist" aria-label="Target recall"></div>
+    <div class="tablewrap"><table id="fixed"></table></div>
+  </section>
+  <details><summary>Table view</summary><div class="tablewrap"><table id="tbl"></table></div></details>
+</main>
+<div class="tip" id="tip"></div>
+<script>
+const DATA = __DATA__;   // {meta:{...}, rows:[{dataset,k,interface,nprobe,recall,qps,...}]}
+// solid = Harmony layouts, dashed = ADSampling variants (like HNSW solid / IVF dashed in the paper), dotted = Faiss
+const IFACES = [
+  ["baseline-hybrid",    "Harmony",            "--series-1", "circle",   ""],
+  ["baseline-dimension", "Harmony-dimension",  "--series-2", "square",   ""],
+  ["baseline-vector",    "Harmony-vector",     "--series-3", "triangle", ""],
+  ["adsampling",         "ADSampling",         "--series-4", "diamond",  "5 3"],
+  ["adsampling-single",  "ADSampling-single",  "--series-5", "cross",    "5 3"],
+  ["faiss",              "Faiss IVF (1 node)", "--series-6", "plus",     "1.5 2.5"],
+];
+const DATASETS = ["gist", "msong", "deep", "sift", "tiny5m", "glove"];
+const NAME = {sift: "SIFT", deep: "DEEP", msong: "MSong", gist: "GIST", glove: "GloVe", tiny5m: "Tiny5M"};
+const RMIN = 0.80;  // the paper shows recall >= 80% only
+const ALWAYS = "adsampling-single";   // except this series, drawn in full
+const NS = "http://www.w3.org/2000/svg";
+const el = (t, a = {}, p) => { const e = document.createElementNS(NS, t); for (const k in a) e.setAttribute(k, a[k]); if (p) p.appendChild(e); return e; };
+const css = v => `var(${v})`;
+document.getElementById("sub").textContent = DATA.meta.subtitle || "";
+
+function marker(shape, x, y, r, color, parent) {
+  const o = {fill: css("--panel"), stroke: css(color), "stroke-width": 1.4};   // hollow markers like the paper
+  if (shape === "circle") return el("circle", {cx: x, cy: y, r, ...o}, parent);
+  if (shape === "square") return el("rect", {x: x - r, y: y - r, width: 2 * r, height: 2 * r, ...o}, parent);
+  if (shape === "triangle") return el("path", {d: `M${x},${y - r * 1.25}L${x + r * 1.15},${y + r * .8}L${x - r * 1.15},${y + r * .8}Z`, ...o, fill: css(color)}, parent);
+  if (shape === "diamond") return el("path", {d: `M${x},${y - r * 1.3}L${x + r * 1.05},${y}L${x},${y + r * 1.3}L${x - r * 1.05},${y}Z`, ...o}, parent);
+  if (shape === "plus") return el("path", {d: `M${x - r * 1.2},${y}L${x + r * 1.2},${y}M${x},${y - r * 1.2}L${x},${y + r * 1.2}`, stroke: css(color), "stroke-width": 1.8}, parent);
+  return el("path", {d: `M${x - r},${y - r}L${x + r},${y + r}M${x - r},${y + r}L${x + r},${y - r}`, stroke: css(color), "stroke-width": 1.6}, parent);
+}
+
+const lg = document.getElementById("legend");
+for (const [, label, color, shape, dash] of IFACES) {
+  const s = document.createElement("span");
+  const sv = el("svg", {width: 34, height: 12});
+  el("line", {x1: 1, y1: 6, x2: 33, y2: 6, stroke: css(color), "stroke-width": 1.6, "stroke-dasharray": dash}, sv);
+  marker(shape, 17, 6, 3.5, color, sv);
+  s.appendChild(sv); s.appendChild(document.createTextNode(label)); lg.appendChild(s);
+}
+
+const tip = document.getElementById("tip");
+const showTip = (ev, html) => { tip.innerHTML = html; tip.style.display = "block"; moveTip(ev); };
+function moveTip(ev) { const w = tip.offsetWidth; let x = ev.clientX + 12; if (x + w > innerWidth - 8) x = ev.clientX - w - 12; tip.style.left = x + "px"; tip.style.top = (ev.clientY + 12) + "px"; }
+const hideTip = () => { tip.style.display = "none"; };
+
+const grid = document.getElementById("grid"), tbl = document.getElementById("tbl");
+tbl.innerHTML = "<tr><th>dataset</th><th>k</th><th>interface</th><th>nprobe</th><th>recall %</th><th>QPS</th></tr>";
+for (const ds of DATASETS) for (const k of [20, 100]) {
+  const rows = DATA.rows.filter(r => r.dataset === ds && r.k === k);
+  if (!rows.length) continue;
+  const panel = document.createElement("div"); panel.className = "panel";
+  panel.innerHTML = `<h2>${NAME[ds] || ds}, K=${k}</h2>`;
+  grid.appendChild(panel);
+  // Linear 0-100% x-axis. ADSampling-single (never reaches 80%) is drawn in full;
+  // every other series keeps the paper's recall >= 80%.
+  const vis = rows.filter(r => r.recall >= RMIN || r.interface === ALWAYS);
+  const below = IFACES.filter(f => rows.some(r => r.interface === f[0]) && !vis.some(r => r.interface === f[0]));
+  const W = 320, H = 230, m = {l: 46, r: 10, t: 6, b: 38};
+  const svg = el("svg", {viewBox: `0 0 ${W} ${H}`, width: "100%", role: "img", "aria-label": `${NAME[ds]} K=${k}: QPS versus recall`});
+  panel.appendChild(svg);
+  const pw = W - m.l - m.r, ph = H - m.t - m.b;
+  el("rect", {x: m.l, y: m.t, width: pw, height: ph, fill: css("--panel")}, svg);
+  const qs = vis.length ? vis.map(r => r.qps) : [10, 100];
+  const lo = Math.pow(10, Math.floor(Math.log10(Math.min(...qs)) - 0.05)), hi = Math.pow(10, Math.ceil(Math.log10(Math.max(...qs)) + 0.05));
+  const X = r => m.l + (r * 100) / 101 * pw;   // one linear axis, 0-100%
+  const Y = q => m.t + (Math.log10(hi) - Math.log10(q)) / (Math.log10(hi) - Math.log10(lo)) * ph;
+  for (let r = 0; r <= 100; r += 10) {
+    el("line", {x1: X(r / 100), x2: X(r / 100), y1: m.t, y2: m.t + ph, stroke: css("--grid"), "stroke-width": 1}, svg);
+    el("text", {x: X(r / 100), y: m.t + ph + 14, "text-anchor": "middle"}, svg).textContent = r;
+  }
+  for (let e = Math.log10(lo); e <= Math.log10(hi) + 1e-9; e++) {
+    const v = Math.pow(10, e), y = Y(v);
+    el("line", {x1: m.l, x2: m.l + pw, y1: y, y2: y, stroke: css("--grid"), "stroke-width": 1}, svg);
+    const t = el("text", {x: m.l - 5, y: y + 4, "text-anchor": "end"}, svg);
+    t.textContent = "10"; const sup = el("tspan", {dy: -5, "font-size": 8}, t); sup.textContent = String(e);
+  }
+  el("text", {class: "axis-label", x: m.l + pw / 2, y: H - 6, "text-anchor": "middle"}, svg).textContent = "Recall(%)";
+  el("text", {class: "axis-label", x: 12, y: m.t + ph / 2, "text-anchor": "middle", transform: `rotate(-90 12 ${m.t + ph / 2})`}, svg).textContent = "QPS";
+  for (const [id, label, color, shape, dash] of IFACES) {
+    const s = vis.filter(r => r.interface === id).sort((a, b) => a.nprobe - b.nprobe);
+    if (!s.length) continue;
+    el("path", {d: s.map((p, i) => `${i ? "L" : "M"}${X(p.recall).toFixed(1)},${Y(p.qps).toFixed(1)}`).join(""),
+      fill: "none", stroke: css(color), "stroke-width": 1.6, "stroke-dasharray": dash, "stroke-linejoin": "round"}, svg);
+    for (const p of s) {
+      const g = el("g", {}, svg);
+      marker(shape, X(p.recall), Y(p.qps), 2.8, color, g);
+      const hit = el("circle", {cx: X(p.recall), cy: Y(p.qps), r: 7, fill: "transparent"}, g);
+      hit.addEventListener("mousemove", ev => showTip(ev, `<b>${label}</b> · ${NAME[ds]} K=${k}<br>nprobe ${p.nprobe}: recall ${(p.recall * 100).toFixed(2)}%, ${p.qps.toFixed(0)} QPS`));
+      hit.addEventListener("mouseleave", hideTip);
+    }
+  }
+  const note = document.createElement("div"); note.className = "note";
+  note.textContent = [
+    ...below.map(f => `${f[1]}: all points below ${RMIN * 100}% recall (max ${(Math.max(...rows.filter(r => r.interface === f[0]).map(r => r.recall)) * 100).toFixed(1)}%)`),
+  ].filter(Boolean).join("; ");
+  panel.appendChild(note);
+  for (const r of rows.slice().sort((a, b) => a.interface.localeCompare(b.interface) || a.nprobe - b.nprobe)) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td>${NAME[ds] || ds}</td><td>${k}</td><td>${(IFACES.find(f => f[0] === r.interface) || [0, r.interface])[1]}</td><td>${r.nprobe}</td><td>${(r.recall * 100).toFixed(2)}</td><td>${r.qps.toFixed(0)}</td>`;
+    tbl.appendChild(tr);
+  }
+}
+
+// ---- QPS at a fixed recall ----
+const DIM = {sift: 128, deep: 256, glove: 300, tiny5m: 384, msong: 420, gist: 960};
+const TARGETS = [0.90, 0.95, 0.99];
+function qpsAt(series, t) {          // series sorted by nprobe; first crossing of recall t
+  for (let i = 0; i < series.length; i++) {
+    const b = series[i];
+    if (b.recall < t) continue;
+    if (i === 0) return b.recall === t ? b.qps : null;   // starts above t: cannot interpolate
+    const a = series[i - 1], f = (t - a.recall) / (b.recall - a.recall);
+    return Math.pow(10, Math.log10(a.qps) + f * (Math.log10(b.qps) - Math.log10(a.qps)));
+  }
+  return null;
+}
+const fixedTbl = document.getElementById("fixed"), seg = document.getElementById("seg");
+function drawFixed(t) {
+  let h = "<tr><th>dataset</th><th>dim</th><th>K</th>" +
+    IFACES.map(f => `<th><span class="sw" style="background:${css(f[2])}"></span>${f[1]}</th>`).join("") + "</tr>";
+  const dss = [...new Set(DATA.rows.map(r => r.dataset))].sort((a, b) => (DIM[a] || 1e9) - (DIM[b] || 1e9));
+  for (const ds of dss) for (const k of [20, 100]) {
+    const rows = DATA.rows.filter(r => r.dataset === ds && r.k === k);
+    if (!rows.length) continue;
+    const q = IFACES.map(f => qpsAt(rows.filter(r => r.interface === f[0]).sort((a, b) => a.nprobe - b.nprobe), t));
+    const base = q[0], best = Math.max(...q.filter(v => v != null));
+    h += `<tr><td>${NAME[ds] || ds}</td><td>${DIM[ds] || ""}</td><td>${k}</td>` + q.map((v, i) => v == null
+      ? `<td class="na">not reached</td>`
+      : `<td class="${v === best ? "best" : ""}">${v.toFixed(0)}${i && base ? ` (&times;${(v / base).toFixed(2)})` : ""}</td>`).join("") + "</tr>";
+  }
+  fixedTbl.innerHTML = h;
+  for (const b of seg.children) b.setAttribute("aria-selected", String(+b.dataset.t === t));
+}
+for (const t of TARGETS) {
+  const b = document.createElement("button");
+  b.type = "button"; b.role = "tab"; b.dataset.t = t; b.textContent = `recall ${Math.round(t * 100)}%`;
+  b.addEventListener("click", () => drawFixed(t));
+  seg.appendChild(b);
+}
+drawFixed(0.95);
+</script>
+</body>
+</html>
