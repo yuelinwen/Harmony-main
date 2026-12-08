@@ -22,6 +22,7 @@
   --series-4: #c98500;
   --series-5: #d55181;
   --series-6: #008300;
+  --series-7: #5b3a8c;
 }
 @media (prefers-color-scheme: dark) {
   :root:where(:not([data-theme="light"])) .viz-root {
@@ -29,7 +30,7 @@
     --page: #121211; --panel: #222226; --grid: #34343a;
     --text-primary: #f0efec; --text-secondary: #c3c2b7; --text-muted: #8f8e86;
     --legend-bg: #1c1c20; --legend-border: #3a3a40;
-    --series-1: #3987e5; --series-2: #d95926; --series-3: #199e70; --series-4: #c98500; --series-5: #d55181; --series-6: #0ca30c;
+    --series-1: #3987e5; --series-2: #d95926; --series-3: #199e70; --series-4: #c98500; --series-5: #d55181; --series-6: #0ca30c; --series-7: #c7b3f0;
   }
 }
 :root[data-theme="dark"] .viz-root {
@@ -37,7 +38,7 @@
   --page: #121211; --panel: #222226; --grid: #34343a;
   --text-primary: #f0efec; --text-secondary: #c3c2b7; --text-muted: #8f8e86;
   --legend-bg: #1c1c20; --legend-border: #3a3a40;
-  --series-1: #3987e5; --series-2: #d95926; --series-3: #199e70; --series-4: #c98500; --series-5: #d55181; --series-6: #0ca30c;
+  --series-1: #3987e5; --series-2: #d95926; --series-3: #199e70; --series-4: #c98500; --series-5: #d55181; --series-6: #0ca30c; --series-7: #c7b3f0;
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; }
@@ -94,19 +95,24 @@ th { color: var(--text-secondary); font-weight: 600; }
 <div class="tip" id="tip"></div>
 <script>
 const DATA = __DATA__;   // {meta:{...}, rows:[{dataset,k,interface,nprobe,recall,qps,...}]}
-// solid = Harmony layouts, dashed = ADSampling variants (like HNSW solid / IVF dashed in the paper), dotted = Faiss
-const IFACES = [
+// solid = Harmony layouts, dashed = ADSampling / DADE variants (like HNSW solid / IVF dashed in the paper), dotted = Faiss
+const ALL_IFACES = [
   ["baseline-hybrid",    "Harmony",            "--series-1", "circle",   ""],
   ["baseline-dimension", "Harmony-dimension",  "--series-2", "square",   ""],
   ["baseline-vector",    "Harmony-vector",     "--series-3", "triangle", ""],
   ["adsampling",         "ADSampling",         "--series-4", "diamond",  "5 3"],
   ["adsampling-single",  "ADSampling-single",  "--series-5", "cross",    "5 3"],
+  ["dade",               "DADE",               "--series-7", "tridown",  "5 3"],
   ["faiss",              "Faiss IVF (1 node)", "--series-6", "plus",     "1.5 2.5"],
 ];
 const DATASETS = ["gist", "msong", "deep", "sift", "tiny5m", "glove"];
 const NAME = {sift: "SIFT", deep: "DEEP", msong: "MSong", gist: "GIST", glove: "GloVe", tiny5m: "Tiny5M"};
 const RMIN = 0.80;  // the paper shows recall >= 80% only
 const ALWAYS = "adsampling-single";   // except this series, drawn in full
+// only series present in the data get a legend entry, curves and a table column (colours stay fixed per series)
+const IFACES = ALL_IFACES.filter(f => DATA.rows.some(r => r.interface === f[0]));
+// x-axis: 0-100% when ADSampling-single is in the data (it never reaches 80%), else the paper's 80-100%
+const X0 = DATA.rows.some(r => r.interface === ALWAYS) ? 0 : RMIN * 100;
 const NS = "http://www.w3.org/2000/svg";
 const el = (t, a = {}, p) => { const e = document.createElementNS(NS, t); for (const k in a) e.setAttribute(k, a[k]); if (p) p.appendChild(e); return e; };
 const css = v => `var(${v})`;
@@ -118,6 +124,7 @@ function marker(shape, x, y, r, color, parent) {
   if (shape === "square") return el("rect", {x: x - r, y: y - r, width: 2 * r, height: 2 * r, ...o}, parent);
   if (shape === "triangle") return el("path", {d: `M${x},${y - r * 1.25}L${x + r * 1.15},${y + r * .8}L${x - r * 1.15},${y + r * .8}Z`, ...o, fill: css(color)}, parent);
   if (shape === "diamond") return el("path", {d: `M${x},${y - r * 1.3}L${x + r * 1.05},${y}L${x},${y + r * 1.3}L${x - r * 1.05},${y}Z`, ...o}, parent);
+  if (shape === "tridown") return el("path", {d: `M${x},${y + r * 1.25}L${x + r * 1.15},${y - r * .8}L${x - r * 1.15},${y - r * .8}Z`, ...o}, parent);
   if (shape === "plus") return el("path", {d: `M${x - r * 1.2},${y}L${x + r * 1.2},${y}M${x},${y - r * 1.2}L${x},${y + r * 1.2}`, stroke: css(color), "stroke-width": 1.8}, parent);
   return el("path", {d: `M${x - r},${y - r}L${x + r},${y + r}M${x - r},${y + r}L${x + r},${y - r}`, stroke: css(color), "stroke-width": 1.6}, parent);
 }
@@ -144,7 +151,7 @@ for (const ds of DATASETS) for (const k of [20, 100]) {
   const panel = document.createElement("div"); panel.className = "panel";
   panel.innerHTML = `<h2>${NAME[ds] || ds}, K=${k}</h2>`;
   grid.appendChild(panel);
-  // Linear 0-100% x-axis. ADSampling-single (never reaches 80%) is drawn in full;
+  // Linear x-axis from X0 to 100%. ADSampling-single (never reaches 80%) is drawn in full;
   // every other series keeps the paper's recall >= 80%.
   const vis = rows.filter(r => r.recall >= RMIN || r.interface === ALWAYS);
   const below = IFACES.filter(f => rows.some(r => r.interface === f[0]) && !vis.some(r => r.interface === f[0]));
@@ -155,9 +162,9 @@ for (const ds of DATASETS) for (const k of [20, 100]) {
   el("rect", {x: m.l, y: m.t, width: pw, height: ph, fill: css("--panel")}, svg);
   const qs = vis.length ? vis.map(r => r.qps) : [10, 100];
   const lo = Math.pow(10, Math.floor(Math.log10(Math.min(...qs)) - 0.05)), hi = Math.pow(10, Math.ceil(Math.log10(Math.max(...qs)) + 0.05));
-  const X = r => m.l + (r * 100) / 101 * pw;   // one linear axis, 0-100%
+  const X = r => m.l + (r * 100 - X0) / (101 - X0) * pw;   // one linear axis, X0-100%
   const Y = q => m.t + (Math.log10(hi) - Math.log10(q)) / (Math.log10(hi) - Math.log10(lo)) * ph;
-  for (let r = 0; r <= 100; r += 10) {
+  for (let r = X0; r <= 100; r += X0 ? 5 : 10) {
     el("line", {x1: X(r / 100), x2: X(r / 100), y1: m.t, y2: m.t + ph, stroke: css("--grid"), "stroke-width": 1}, svg);
     el("text", {x: X(r / 100), y: m.t + ph + 14, "text-anchor": "middle"}, svg).textContent = r;
   }

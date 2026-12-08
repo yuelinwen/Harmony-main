@@ -870,10 +870,10 @@ void GroupWorker::search(bool cut, bool minorCut) {
         stat.heapBytesByPos[p] = heapBytesByPos[p];
     }
     if (adsOn && adsCheck) {
-        ads::workerCheckLine(rank, "ads.logic.branch", adsBlocks > 0 && adsBranchBad == 0,
+        ads::workerCheckLine(rank, (adsName + ".logic.branch").c_str(), adsBlocks > 0 && adsBranchBad == 0,
                              std::format("{} blocks, blocks where a live candidate missed the ADSampling branch {}",
                                          adsBlocks, adsBranchBad));
-        ads::workerCheckLine(rank, "ads.logic.forward", adsBlocks > 0 && adsForwardBad == 0,
+        ads::workerCheckLine(rank, (adsName + ".logic.forward").c_str(), adsBlocks > 0 && adsForwardBad == 0,
                              std::format("{} blocks, forwarded INFINITY count != skip+pruned in {}", adsBlocks,
                                          adsForwardBad));
     }

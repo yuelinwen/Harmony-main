@@ -48,6 +48,7 @@ iface_args () {
     baseline-vector)    echo "--baseline --team 4 --group 4 --block 2" ;;
     adsampling)         echo "--adsampling --team 2 --group 2 --block 2" ;;
     adsampling-single)  echo "--adsampling-single --team 2 --group 2 --block 2" ;;
+    dade)               echo "--dade --team 2 --group 2 --block 2" ;;
     faiss)              echo "--run_faiss (single node)" ;;
     *) return 1 ;;
   esac

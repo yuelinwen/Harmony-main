@@ -694,6 +694,22 @@ public:
         ads::workerCheckLine(rank, "ads.logic.tail", tailBad == 0,
                              std::format("tail blocks not ending on the exact test (d == D, scale 1): {}", tailBad));
     }
+    // ---- DADE (--dade only; added for the experiments) ----
+    // Same hook as --adsampling: the per-block tests come prebuilt from
+    // query.cpp (dadeplug::workerTests, the only translation unit that
+    // compiles DADE's vendor/dade.h); search() then runs the ADSampling branch
+    // with them, unchanged. Called after init() and fillChainPos().
+    void setDade(std::vector<std::vector<ads::Test>> tests, size_t chainDims, bool check) {
+        adsOn = true;
+        adsSingle = false;
+        adsCheck = check;
+        adsChainDims = chainDims;
+        adsTests = std::move(tests);
+        adsName = "dade";
+        std::cout << "node " << rank << " dade: slice " << info.block_dim << "/" << info.d << ", D(chain) "
+                  << chainDims << std::endl;
+    }
+    std::string adsName = "ads";  // prefix of the runtime CHECK lines below: ads or dade
     bool adsOn = false;
     bool adsSingle = false;  // --adsampling-single
     bool adsCheck = false;

@@ -93,7 +93,7 @@ inline RotateSnapshot snapshotBeforeRotate(const Index& index, const float* quer
 
 // ---- ads.rotate: P orthogonal, distances kept, nearest clusters kept ----
 inline void checkRotate(const Index& index, const float* query, const RotateSnapshot& s,
-                        const std::vector<float>& P) {
+                        const std::vector<float>& P, const std::string& prefix = "ads") {
     size_t D = index.d;
     double orth = 0;  // max |P^T P - I|
     for (size_t i = 0; i < D; i++)
@@ -102,7 +102,7 @@ inline void checkRotate(const Index& index, const float* query, const RotateSnap
             for (size_t t = 0; t < D; t++) dot += (double)P[t * D + i] * P[t * D + j];
             orth = std::max(orth, std::abs(dot - (i == j ? 1.0 : 0.0)));
         }
-    checkLine("ads.rotate.orth", orth < 1e-5, std::format("max|P^T P - I|={:.3e}", orth));
+    checkLine((prefix + ".rotate.orth").c_str(), orth < 1e-5, std::format("max|P^T P - I|={:.3e}", orth));
 
     double worst = 0;
     for (size_t i = 0; i < s.pairQuery.size(); i++) {
@@ -110,7 +110,7 @@ inline void checkRotate(const Index& index, const float* query, const RotateSnap
         double rel = std::abs(after - s.pairDist[i]) / std::max(s.pairDist[i], 1e-12);
         worst = std::max(worst, rel);
     }
-    checkLine("ads.rotate.dist", worst < 1e-5,
+    checkLine((prefix + ".rotate.dist").c_str(), worst < 1e-5,
               std::format("{} query/base pairs, max relative change={:.3e}", s.pairQuery.size(), worst));
 
     size_t changed = 0;
@@ -119,7 +119,7 @@ inline void checkRotate(const Index& index, const float* query, const RotateSnap
         std::set<size_t> a(after.begin(), after.end()), b(s.probe[i].begin(), s.probe[i].end());
         if (a != b) changed++;
     }
-    checkLine("ads.rotate.probe", changed == 0,
+    checkLine((prefix + ".rotate.probe").c_str(), changed == 0,
               std::format("{} queries, nearest {} clusters changed for {}", s.probeQuery.size(), s.probeCount,
                           changed));
 }
@@ -222,7 +222,7 @@ inline void checkDco(const Index& index, const float* query, size_t nq, size_t k
 
 // ---- ads.logic.result: the chain's sums are the exact rotated distances ----
 inline void checkResult(const Index& index, const float* query, size_t nq, size_t k, const float* distances,
-                        const idx_t* labels, size_t teamSize) {
+                        const idx_t* labels, size_t teamSize, const std::string& prefix = "ads") {
     size_t D = index.d;
     size_t chainDims = teamSize * (D / teamSize);
     size_t maxId = 0;
@@ -245,7 +245,7 @@ inline void checkResult(const Index& index, const float* query, size_t nq, size_
             if (rel > 1e-4) bad++;
             checked++;
         }
-    checkLine("ads.logic.result", checked > 0 && bad == 0,
+    checkLine((prefix + ".logic.result").c_str(), checked > 0 && bad == 0,
               std::format("{} results, distance off by >1e-4: {}, worst relative error={:.3e}", checked, bad, worst));
 }
 

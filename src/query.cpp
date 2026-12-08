@@ -16,6 +16,7 @@
 
 #include "ads_check.h"
 #include "adsampling.h"
+#include "dade_check.h"  // --dade; compiles vendor/dade.h, so this file only
 #include "measure.h"
 #include "tribase.h"
 #include "utils.h"
@@ -29,7 +30,7 @@ bool str_lower_equal(const std::string& a, const std::string& b) {
 }
 
 int workerMain(int rank, bool cut, Index::SearchMode mode, bool blockSend, bool minorCut,
-               const ads::Config* adsCfg) {
+               const ads::Config* adsCfg, const dadeplug::Config* dadeCfg) {
     if (mode == Index::SearchMode::DIVIDE_IVF) {
         BaseWorker worker;
         worker.init(rank);
@@ -42,10 +43,29 @@ int workerMain(int rank, bool cut, Index::SearchMode mode, bool blockSend, bool 
         node.postSearch();
     } else {
         GroupWorker worker;
+        // --dade: the master broadcasts its tables right after the barrier both
+        // sides passed, before preSearch sends anything init() waits for.
+        dadeplug::Tables dadeTables;
+        if (dadeCfg != nullptr) {
+            dadeplug::bcastTables(dadeTables, rank);
+        }
         worker.init(rank, blockSend);
         worker.fillChainPos();  // harness: needs blockSearchOrder, so after init
         if (adsCfg != nullptr) {
             worker.setAdsampling(*adsCfg);  // --adsampling: needs info and chainPos
+        }
+        if (dadeCfg != nullptr) {
+            if (dadeTables.blockDim != worker.info.block_dim || dadeTables.T != worker.info.teamSize) {
+                std::cerr << "--dade: tables built for another layout" << std::endl;
+                MPI_Abort(MPI_COMM_WORLD, 1);
+            }
+            std::vector<int> chainOfBlock;
+            auto tests = dadeplug::workerTests(dadeTables, worker.blockSearchOrder, worker.chainPos, dadeCfg->deltaD,
+                                               chainOfBlock);
+            if (dadeCfg->check) {
+                dadeplug::workerChecks(worker, dadeTables, tests, chainOfBlock, dadeCfg->deltaD);
+            }
+            worker.setDade(std::move(tests), dadeTables.chainDims, dadeCfg->check);
         }
         worker.receiveQuery();
         worker.search(cut, minorCut);
@@ -222,6 +242,27 @@ int main(int argc, char* argv[]) {
         .help("--adsampling: run the correctness checks (prints CHECK lines; never use for timed runs)")
         .default_value(false)
         .implicit_value(true);
+    program.add_argument("--dade")
+        .help("variant: Harmony with DADE (PCA rotation + empirical hypothesis test, Deng et al. VLDB'25) as the "
+              "per-worker distance comparison; group mode only; needs scripts/dade/ outputs")
+        .default_value(false)
+        .implicit_value(true);
+    program.add_argument("--dade_ps")
+        .help("--dade: significance level Ps; selects E/<Ps>.fvecs written by getEpsilon.py")
+        .default_value(0.1f)
+        .scan<'f', float>();
+    program.add_argument("--dade_delta_d")
+        .help("--dade: dimensions between two tests (delta_d)")
+        .default_value(32ul)
+        .action([](const std::string& value) -> size_t { return std::stoul(value); });
+    program.add_argument("--dade_dir")
+        .help("--dade: folder with P.fvecs, LMD.fvecs, E/ and pairs.i32 from scripts/dade/; default "
+              "<benchmarks_path>/<dataset>/dade")
+        .default_value(std::string(""));
+    program.add_argument("--dade_check")
+        .help("--dade: run the correctness checks (prints CHECK lines; never use for timed runs)")
+        .default_value(false)
+        .implicit_value(true);
     program.add_argument("--measurements_dir")
         .help("folder the measurement CSVs are appended to (added for the experiments); default "
               "~/expirementresult/<YYYYMMDDHHMM Montreal>-<variant>/measurements")
@@ -243,7 +284,7 @@ int main(int argc, char* argv[]) {
         presumeNqOverridden = true;
     }
     // Resolved on every rank from the same argv, so no broadcast is needed.
-    static const char* kVariants[] = {"baseline", "adsampling", "adsampling-single"};
+    static const char* kVariants[] = {"baseline", "adsampling", "adsampling-single", "dade"};
     std::string variant;
     for (const char* v : kVariants) {
         if (program.get<bool>(v)) {
@@ -293,6 +334,38 @@ int main(int argc, char* argv[]) {
         }
         if (adsCfg.deltaD == 0 || !(adsCfg.epsilon0 >= 0.0f)) {
             std::cerr << "--ads_delta_d must be > 0 and --ads_eps0 >= 0" << std::endl;
+            return 1;
+        }
+    }
+    // --dade settings, and the combinations it refuses.
+    const bool dade = (variant == "dade");
+    dadeplug::Config dadeCfg;
+    dadeCfg.ps = program.get<float>("dade_ps");
+    dadeCfg.deltaD = program.get<size_t>("dade_delta_d");
+    dadeCfg.dir = program.get<std::string>("dade_dir");
+    dadeCfg.check = program.get<bool>("dade_check");
+    if (!dade) {
+        for (const char* f : {"--dade_ps", "--dade_delta_d", "--dade_dir", "--dade_check"}) {
+            if (program.is_used(f)) {
+                std::cerr << f << " only applies to --dade" << std::endl;
+                return 1;
+            }
+        }
+    } else {
+        if (program.get<std::string>("--mode") != "group") {
+            std::cerr << "--dade needs --mode group: only the group search runs the per-worker DCO" << std::endl;
+            return 1;
+        }
+        if (program.get<bool>("minorCut")) {
+            std::cerr << "--dade and --minorCut both test inside a slice; pick one" << std::endl;
+            return 1;
+        }
+        if (program.get<bool>("run_faiss")) {
+            std::cerr << "--dade is a Harmony variant; it does not apply to --run_faiss" << std::endl;
+            return 1;
+        }
+        if (dadeCfg.deltaD == 0 || !(dadeCfg.ps > 0.0f && dadeCfg.ps < 1.0f)) {
+            std::cerr << "--dade_delta_d must be > 0 and --dade_ps in (0, 1)" << std::endl;
             return 1;
         }
     }
@@ -376,7 +449,8 @@ int main(int argc, char* argv[]) {
     if (rank != 0) {
         if (!run_faiss) {
             MPI_Barrier(MPI_COMM_WORLD);
-            workerMain(rank, pruning, searchMode, blockSend, minorCut, adsampling ? &adsCfg : nullptr);
+            workerMain(rank, pruning, searchMode, blockSend, minorCut, adsampling ? &adsCfg : nullptr,
+                       dade ? &dadeCfg : nullptr);
         }
     } else {
 
@@ -793,6 +867,106 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        // --dade: PCA rotation of base vectors, centroids and queries with
+        // P.fvecs from scripts/dade/pca.py, done like --adsampling's (after the
+        // index is built or loaded, in memory only, query rotation charged to
+        // every search). Then the per-chain eigenvalue / epsilon tables the
+        // workers build their tests from, broadcast after the barrier below.
+        // PCA and epsilon are DADE's offline preprocessing (scripts/dade/),
+        // not charged to the search; neither is building the tables here.
+        dadeplug::Tables dadeTables;
+        bool dadeSent = false;
+        double dadeQueryRotateSec = 0;
+        unsigned long long dadeQueryChecksum = 0;
+        int dadeRotations = 0;
+        std::filesystem::file_time_type dadeCacheTime{};
+        bool dadeCacheExists = false;
+        if (dade) {
+            std::string dir =
+                dadeCfg.dir.empty() ? std::format("{}/{}/dade", benchmarks_path, dataset) : dadeCfg.dir;
+            dadeplug::Fvecs P = dadeplug::readFvecs(dir + "/P.fvecs");
+            dadeplug::Fvecs L = dadeplug::readFvecs(dir + "/LMD.fvecs");
+            dadeplug::Fvecs E = dadeplug::readFvecs(dadeplug::epsilonFile(dir, dadeCfg.ps));
+            std::vector<int32_t> pairs = dadeplug::readPairs(dir + "/pairs.i32");
+            if (dadeCfg.check) {
+                dadeplug::checkFiles(P, L, E, pairs, d, nb, dir, dadeCfg.ps);
+                dadeplug::infoOrder(L.data);
+            }
+            if (P.rows != d || P.dim != d || L.dim != d || E.dim != d) {
+                std::cerr << "--dade: " << dir << " was not made for this dataset (d=" << d << ")" << std::endl;
+                MPI_Abort(MPI_COMM_WORLD, 1);
+            }
+            ads::RotateSnapshot snap;
+            if (dadeCfg.check) {
+                snap = ads::snapshotBeforeRotate(index, query.get(), nq);
+                dadeCacheExists = std::filesystem::exists(index_path);
+                if (dadeCacheExists) dadeCacheTime = std::filesystem::last_write_time(index_path);
+            }
+            Stopwatch rotWatch;
+            index.rotate(P.data);
+            double baseRotateSec = rotWatch.elapsedSeconds();
+            rotWatch.reset();
+            ads::rotateRows(query.get(), nq, d, P.data);
+            dadeQueryRotateSec = rotWatch.elapsedSeconds();
+            dadeRotations++;
+            if (dadeCfg.check) {
+                ads::checkRotate(index, query.get(), snap, P.data, "dade");
+                dadeQueryChecksum = ads::checksum(query.get(), nq * d);
+                dadeplug::checkLambda(index, L.data);
+            }
+
+            Stopwatch tabWatch;
+            SearchOrder order(teamSize, blockCount, true);  // the block order every worker builds in init()
+            dadeTables.T = teamSize;
+            dadeTables.blockDim = d / teamSize;
+            dadeTables.chainDims = teamSize * (d / teamSize);
+            dadeTables.chains = dadeplug::distinctChains(order);
+            std::vector<const float*> byId = dadeplug::rowsById(index, nb);
+            size_t ns = pairs.size() / 2;
+            std::vector<const float*> x0(ns), x1(ns);
+            for (size_t i = 0; i < ns; i++) {
+                x0[i] = byId[pairs[i]];
+                x1[i] = byId[pairs[ns + i]];
+                if (x0[i] == nullptr || x1[i] == nullptr) {
+                    std::cerr << "--dade: pair id not in the index" << std::endl;
+                    MPI_Abort(MPI_COMM_WORLD, 1);
+                }
+            }
+            for (const auto& chain : dadeTables.chains) {
+                std::vector<size_t> walk = dadeplug::walkDims(chain, dadeTables.blockDim);
+                std::vector<float> lmd(walk.size());
+                for (size_t j = 0; j < walk.size(); j++) lmd[j] = L.data[walk[j]];
+                dadeTables.lmdWalk.push_back(lmd);
+                if (dadeplug::isNatural(chain) && dadeTables.chainDims == d) {
+                    dadeTables.epsWalk.push_back(E.data);  // DADE's own order: getEpsilon.py's E file
+                    dadeTables.epsFromFile.push_back(1);
+                } else {
+                    std::vector<float> cdf = dadeplug::vendorCdf(lmd);
+                    dadeTables.epsWalk.push_back(dadeplug::epsilonForWalk(x0, x1, walk, cdf, (double)dadeCfg.ps));
+                    dadeTables.epsFromFile.push_back(0);
+                }
+            }
+            double tabSec = tabWatch.elapsedSeconds();
+            cout << std::format("dade: PCA-rotated base+centroids in {:.3f}s, {} queries in {:.6f}s (charged to "
+                                "every search); ps {:.2f} delta_d {}; tables for {} chains in {:.3f}s; {}",
+                                baseRotateSec, nq, dadeQueryRotateSec, dadeCfg.ps, dadeCfg.deltaD,
+                                dadeTables.chains.size(), tabSec, dir)
+                 << endl;
+            if (dadeCfg.check) {
+                dadeplug::checkWalk(dadeTables, order, d);
+                if (dadeTables.chainDims == d) {
+                    std::vector<idx_t> natural(teamSize);
+                    for (size_t i = 0; i < teamSize; i++) natural[i] = (idx_t)(i + 1);
+                    std::vector<size_t> walk = dadeplug::walkDims(natural, dadeTables.blockDim);
+                    size_t zero = 0;
+                    std::vector<float> ported = dadeplug::epsilonForWalk(x0, x1, walk, dadeplug::vendorCdf(L.data),
+                                                                         (double)dadeCfg.ps, &zero);
+                    dadeplug::checkEpsPrefix(ported, E.data, zero);
+                }
+                dadeplug::checkHeldOut(dadeTables, byId, dadeCfg.ps, dadeCfg.deltaD);
+            }
+        }
+
         auto doSearch = [&](auto nprobe, auto opt_level, auto ratio, auto early_stop_flag, auto f_time,
                             float* distances, idx_t* labels, Index::Param* param) -> Stats {
             auto path = std::format("{}/{}/index/index_nlist_{}_{}.index", benchmarks_path, dataset, nlist,
@@ -836,6 +1010,12 @@ int main(int argc, char* argv[]) {
                                    std::format("rotations {}, query buffer unchanged since rotation: {}",
                                                adsRotations, same));
                 }
+                if (dade && dadeCfg.check) {
+                    bool same = ads::checksum(query.get(), nq * d) == dadeQueryChecksum;
+                    ads::checkLine("dade.logic.rotate_once", dadeRotations == 1 && same,
+                                   std::format("rotations {}, query buffer unchanged since rotation: {}",
+                                               dadeRotations, same));
+                }
                 index.preSearch(nb, workerCount, blockCount, warmUpSearchList, warmUpSearchListSize, param, path);
                 if (loop > 1) {
                     index.search(nq, query.get(), k, distances, labels, ratio);
@@ -846,6 +1026,18 @@ int main(int argc, char* argv[]) {
                 }
                 search_time = stopwatch.elapsedSeconds() / loop;
                 index.postSearch();
+                if (dade) {
+                    search_time += dadeQueryRotateSec;  // query rotation, charged as DADE-main charges rotation_time
+                    if (dadeCfg.check) {
+                        dadeplug::checkDco(index, query.get(), nq, k, distances, dadeTables, blockCount,
+                                           dadeCfg.deltaD);
+                        ads::checkResult(index, query.get(), nq, k, distances, labels, teamSize, "dade");
+                        bool cacheKept = !dadeCacheExists ||
+                                         std::filesystem::last_write_time(index_path) == dadeCacheTime;
+                        ads::checkLine("dade.logic.cache", cacheKept,
+                                       std::format("index cache on disk untouched by the rotation: {}", cacheKept));
+                    }
+                }
                 if (adsampling) {
                     search_time += adsQueryRotateSec;  // query rotation, charged as in ADSampling-main
                     if (adsCfg.check) {
@@ -932,6 +1124,10 @@ int main(int argc, char* argv[]) {
                     // std::cout << RESET;
 
                     MPI_Barrier(MPI_COMM_WORLD);
+                    if (dade && !dadeSent) {  // --dade: workers wait for this right after their barrier
+                        dadeplug::bcastTables(dadeTables, 0);
+                        dadeSent = true;
+                    }
 
                     Index::Param param;
                     param.orderOptimize = !disableOrderOptimize;
