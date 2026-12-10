@@ -9,6 +9,9 @@
 #   baseline-vector     --baseline        4x1  (team 4, group 4, block 2)  Harmony-vector
 #   adsampling          --adsampling      2x2
 #   adsampling-single   --adsampling-single 2x2
+#   dade                --dade            2x2
+#   dade-vector         --dade-vector     4x1  (DADE in its own dim order, team size 1)
+#   dade-cross          --dade-cross      2x2  (PCA dims interleaved across the two slices)
 #   faiss               single-node Faiss IVF (same nlist = sqrt(N)) on the master only,
 #                       one process per dataset and k searching all 15 nprobes
 #
@@ -49,6 +52,8 @@ iface_args () {
     adsampling)         echo "--adsampling --team 2 --group 2 --block 2" ;;
     adsampling-single)  echo "--adsampling-single --team 2 --group 2 --block 2" ;;
     dade)               echo "--dade --team 2 --group 2 --block 2" ;;
+    dade-vector)        echo "--dade-vector --team 4 --group 4 --block 2" ;;
+    dade-cross)         echo "--dade-cross --team 2 --group 2 --block 2" ;;
     faiss)              echo "--run_faiss (single node)" ;;
     *) return 1 ;;
   esac

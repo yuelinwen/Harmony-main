@@ -1,7 +1,9 @@
 #pragma once
 // DADE (Deng et al., VLDB 2025) as a DCO plug-in for Harmony's group search.
 // Added for the experiments; not part of the authors' Harmony code. Used only
-// when the run is launched with --dade.
+// when the run is launched with --dade, --dade-vector (the same, but only in
+// the vector layout, team size 1) or --dade-cross (PCA dims interleaved across
+// the slices, see crossPerm below).
 //
 // Same hook as --adsampling (adsampling.h): each worker scans its slice in
 // delta_d chunks and tests the running sum against r * scale; the scan, the
@@ -49,6 +51,8 @@ struct Config {
     size_t deltaD = 32;   // dimensions between two tests
     std::string dir;      // P.fvecs, LMD.fvecs, E/, pairs.i32
     bool check = false;
+    std::string variant = "dade";  // dade, dade-vector or dade-cross
+    bool cross = false;            // --dade-cross: interleave PCA dims across the team's slices
 };
 
 // What every worker needs, built by the master and broadcast once.
@@ -151,6 +155,50 @@ inline std::vector<std::vector<ads::Test>> workerTests(const Tables& t, const Se
                 tests[b] = buildTests((size_t)chainPos[b] * t.blockDim, t.blockDim, t.chainDims, deltaD);
     }
     return tests;
+}
+
+// ---- --dade-cross: PCA dims interleaved across the team's slices ----
+// Harmony change, not in DADE. With --dade, worker r holds PCA dims
+// [(r-1)B, rB), so a chain that starts at r > 1 first walks low-variance dims,
+// where DADE's random-pair epsilon wrongly rejects near neighbours. With
+// --dade-cross, worker r holds PCA dims r-1, r-1+T, r-1+2T, ... instead, so
+// every slice -- and so the head of every chain -- holds high-variance dims.
+// Done by permuting P's columns (and LMD the same way) before the rotation:
+// physical dim j of every rotated vector is PCA dim perm[j]. Everything else
+// (walks, cdf, epsilon by epsilonForWalk, tests, scan) is unchanged and works
+// on the physical dims. Dims past T * B (d not divisible by T) keep their place.
+inline std::vector<size_t> crossPerm(size_t d, size_t T) {
+    size_t B = d / T;
+    std::vector<size_t> perm(d);
+    for (size_t r = 0; r < T; r++)
+        for (size_t i = 0; i < B; i++) perm[r * B + i] = i * T + r;
+    for (size_t j = T * B; j < d; j++) perm[j] = j;
+    return perm;
+}
+
+// P is d x d row-major and rotates rows as x' = x P (ads::rotateRows), so
+// permuting its columns gives (x P')_j = (x P)_{perm[j]}.
+inline std::vector<float> permuteColumns(const std::vector<float>& P, size_t d, const std::vector<size_t>& perm) {
+    std::vector<float> out(d * d);
+    for (size_t i = 0; i < d; i++)
+        for (size_t j = 0; j < d; j++) out[i * d + j] = P[i * d + perm[j]];
+    return out;
+}
+
+inline std::vector<float> permuteVec(const std::vector<float>& v, const std::vector<size_t>& perm) {
+    std::vector<float> out(perm.size());
+    for (size_t j = 0; j < perm.size(); j++) out[j] = v[perm[j]];
+    return out;
+}
+
+// Share of the total eigenvalue mass in the first n walked dims of a walk.
+inline double headShare(const std::vector<float>& lmdWalk, size_t n) {
+    double head = 0, tot = 0;
+    for (size_t j = 0; j < lmdWalk.size(); j++) {
+        tot += lmdWalk[j];
+        if (j < n) head += lmdWalk[j];
+    }
+    return tot > 0 ? head / tot : 0;
 }
 
 // ---- master -> workers, once, right after the barrier before preSearch ----

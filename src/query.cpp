@@ -247,6 +247,17 @@ int main(int argc, char* argv[]) {
               "per-worker distance comparison; group mode only; needs scripts/dade/ outputs")
         .default_value(false)
         .implicit_value(true);
+    program.add_argument("--dade-vector")
+        .help("variant: --dade in the vector layout only (team size 1, i.e. --team = number of workers): every "
+              "worker holds whole vectors, so DADE walks all dims in its own order; refused in other layouts")
+        .default_value(false)
+        .implicit_value(true);
+    program.add_argument("--dade-cross")
+        .help("variant: --dade with the PCA dims interleaved across a team's slices (worker r holds PCA dims "
+              "r-1, r-1+T, r-1+2T, ...) so every chain starts on high-variance dims; team size >= 2. Harmony "
+              "change, not in DADE")
+        .default_value(false)
+        .implicit_value(true);
     program.add_argument("--dade_ps")
         .help("--dade: significance level Ps; selects E/<Ps>.fvecs written by getEpsilon.py")
         .default_value(0.1f)
@@ -284,7 +295,8 @@ int main(int argc, char* argv[]) {
         presumeNqOverridden = true;
     }
     // Resolved on every rank from the same argv, so no broadcast is needed.
-    static const char* kVariants[] = {"baseline", "adsampling", "adsampling-single", "dade"};
+    static const char* kVariants[] = {"baseline", "adsampling", "adsampling-single", "dade", "dade-vector",
+                                      "dade-cross"};
     std::string variant;
     for (const char* v : kVariants) {
         if (program.get<bool>(v)) {
@@ -337,31 +349,34 @@ int main(int argc, char* argv[]) {
             return 1;
         }
     }
-    // --dade settings, and the combinations it refuses.
-    const bool dade = (variant == "dade");
+    // --dade / --dade-vector / --dade-cross settings, and the combinations they refuse.
+    const bool dade = (variant == "dade" || variant == "dade-vector" || variant == "dade-cross");
     dadeplug::Config dadeCfg;
     dadeCfg.ps = program.get<float>("dade_ps");
     dadeCfg.deltaD = program.get<size_t>("dade_delta_d");
     dadeCfg.dir = program.get<std::string>("dade_dir");
     dadeCfg.check = program.get<bool>("dade_check");
+    dadeCfg.variant = variant;
+    dadeCfg.cross = (variant == "dade-cross");
     if (!dade) {
         for (const char* f : {"--dade_ps", "--dade_delta_d", "--dade_dir", "--dade_check"}) {
             if (program.is_used(f)) {
-                std::cerr << f << " only applies to --dade" << std::endl;
+                std::cerr << f << " only applies to --dade, --dade-vector and --dade-cross" << std::endl;
                 return 1;
             }
         }
     } else {
         if (program.get<std::string>("--mode") != "group") {
-            std::cerr << "--dade needs --mode group: only the group search runs the per-worker DCO" << std::endl;
+            std::cerr << "--" << variant << " needs --mode group: only the group search runs the per-worker DCO"
+                      << std::endl;
             return 1;
         }
         if (program.get<bool>("minorCut")) {
-            std::cerr << "--dade and --minorCut both test inside a slice; pick one" << std::endl;
+            std::cerr << "--" << variant << " and --minorCut both test inside a slice; pick one" << std::endl;
             return 1;
         }
         if (program.get<bool>("run_faiss")) {
-            std::cerr << "--dade is a Harmony variant; it does not apply to --run_faiss" << std::endl;
+            std::cerr << "--" << variant << " is a Harmony variant; it does not apply to --run_faiss" << std::endl;
             return 1;
         }
         if (dadeCfg.deltaD == 0 || !(dadeCfg.ps > 0.0f && dadeCfg.ps < 1.0f)) {
@@ -444,6 +459,19 @@ int main(int argc, char* argv[]) {
             cerr << "groupCount < teamCount" << endl;
             return 1;
         }
+    }
+    // --dade-vector / --dade-cross: each is meant for one kind of layout.
+    if (variant == "dade-vector" && teamSize != 1) {
+        cerr << "--dade-vector needs the vector layout, team size 1 (--team = number of workers, e.g. --team 4 "
+                "--group 4); got team size "
+             << teamSize << endl;
+        return 1;
+    }
+    if (variant == "dade-cross" && teamSize < 2) {
+        cerr << "--dade-cross interleaves dims across a team's slices and needs team size >= 2; with team size 1 "
+                "use --dade-vector"
+             << endl;
+        return 1;
     }
 
     if (rank != 0) {
@@ -896,6 +924,15 @@ int main(int argc, char* argv[]) {
                 std::cerr << "--dade: " << dir << " was not made for this dataset (d=" << d << ")" << std::endl;
                 MPI_Abort(MPI_COMM_WORLD, 1);
             }
+            // --dade-cross: rotate with P's columns (and read LMD) in the interleaved
+            // order, so physical dim j of every rotated vector is PCA dim perm[j].
+            // --dade / --dade-vector: perm is the identity and P, LMD are used as read.
+            std::vector<size_t> perm(d);
+            for (size_t j = 0; j < d; j++) perm[j] = j;
+            if (dadeCfg.cross) perm = dadeplug::crossPerm(d, teamSize);
+            const std::vector<float> Prot = dadeCfg.cross ? dadeplug::permuteColumns(P.data, d, perm) : P.data;
+            const std::vector<float> Lrot = dadeCfg.cross ? dadeplug::permuteVec(L.data, perm) : L.data;
+            if (dadeCfg.check && dadeCfg.cross) dadeplug::checkCross(P.data, Prot, L.data, Lrot, perm, d, teamSize);
             ads::RotateSnapshot snap;
             if (dadeCfg.check) {
                 snap = ads::snapshotBeforeRotate(index, query.get(), nq);
@@ -903,16 +940,16 @@ int main(int argc, char* argv[]) {
                 if (dadeCacheExists) dadeCacheTime = std::filesystem::last_write_time(index_path);
             }
             Stopwatch rotWatch;
-            index.rotate(P.data);
+            index.rotate(Prot);
             double baseRotateSec = rotWatch.elapsedSeconds();
             rotWatch.reset();
-            ads::rotateRows(query.get(), nq, d, P.data);
+            ads::rotateRows(query.get(), nq, d, Prot);
             dadeQueryRotateSec = rotWatch.elapsedSeconds();
             dadeRotations++;
             if (dadeCfg.check) {
-                ads::checkRotate(index, query.get(), snap, P.data, "dade");
+                ads::checkRotate(index, query.get(), snap, Prot, "dade");
                 dadeQueryChecksum = ads::checksum(query.get(), nq * d);
-                dadeplug::checkLambda(index, L.data);
+                dadeplug::checkLambda(index, Lrot);
             }
 
             Stopwatch tabWatch;
@@ -935,9 +972,10 @@ int main(int argc, char* argv[]) {
             for (const auto& chain : dadeTables.chains) {
                 std::vector<size_t> walk = dadeplug::walkDims(chain, dadeTables.blockDim);
                 std::vector<float> lmd(walk.size());
-                for (size_t j = 0; j < walk.size(); j++) lmd[j] = L.data[walk[j]];
+                for (size_t j = 0; j < walk.size(); j++) lmd[j] = Lrot[walk[j]];
                 dadeTables.lmdWalk.push_back(lmd);
-                if (dadeplug::isNatural(chain) && dadeTables.chainDims == d) {
+                // the E file is for DADE's own order: the natural chain over all d dims, not interleaved
+                if (dadeplug::isNatural(chain) && dadeTables.chainDims == d && !dadeCfg.cross) {
                     dadeTables.epsWalk.push_back(E.data);  // DADE's own order: getEpsilon.py's E file
                     dadeTables.epsFromFile.push_back(1);
                 } else {
@@ -947,17 +985,27 @@ int main(int argc, char* argv[]) {
                 }
             }
             double tabSec = tabWatch.elapsedSeconds();
-            cout << std::format("dade: PCA-rotated base+centroids in {:.3f}s, {} queries in {:.6f}s (charged to "
-                                "every search); ps {:.2f} delta_d {}; tables for {} chains in {:.3f}s; {}",
+            std::string heads;
+            for (size_t c = 0; c < dadeTables.chains.size(); c++)
+                heads += std::format("{}{:.1f}%", c ? "/" : "", 100 * dadeplug::headShare(dadeTables.lmdWalk[c],
+                                                                                         dadeCfg.deltaD));
+            cout << std::format("dade: variant {}{}; PCA-rotated base+centroids in {:.3f}s, {} queries in {:.6f}s "
+                                "(charged to every search); ps {:.2f} delta_d {}; tables for {} chains in {:.3f}s "
+                                "(eigenvalue mass at the first test {}); {}",
+                                dadeCfg.variant, dadeCfg.cross ? " (PCA dims interleaved across slices)" : "",
                                 baseRotateSec, nq, dadeQueryRotateSec, dadeCfg.ps, dadeCfg.deltaD,
-                                dadeTables.chains.size(), tabSec, dir)
+                                dadeTables.chains.size(), tabSec, heads, dir)
                  << endl;
             if (dadeCfg.check) {
                 dadeplug::checkWalk(dadeTables, order, d);
+                dadeplug::infoHead(dadeTables, dadeCfg.deltaD);
+                if (dadeCfg.variant == "dade-vector") dadeplug::checkVectorLayout(dadeTables, d);
                 if (dadeTables.chainDims == d) {
-                    std::vector<idx_t> natural(teamSize);
-                    for (size_t i = 0; i < teamSize; i++) natural[i] = (idx_t)(i + 1);
-                    std::vector<size_t> walk = dadeplug::walkDims(natural, dadeTables.blockDim);
+                    // getEpsilon.py's loop on DADE's own order (PCA dims 0..d-1) must give
+                    // the E file. With --dade-cross PCA dim i sits at physical dim inv[i],
+                    // so this also checks that the rows were permuted as perm says.
+                    std::vector<size_t> walk(d);
+                    for (size_t j = 0; j < d; j++) walk[perm[j]] = j;
                     size_t zero = 0;
                     std::vector<float> ported = dadeplug::epsilonForWalk(x0, x1, walk, dadeplug::vendorCdf(L.data),
                                                                          (double)dadeCfg.ps, &zero);
