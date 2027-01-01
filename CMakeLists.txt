@@ -24,6 +24,13 @@ link_directories(${MKL_ROOT}/lib/intel64)
 
 option(ENABLE_PROFILING "Enable profiling" OFF)
 
+# CPU 不支持 AVX-512 时打开。默认关，和作者原来的编译一样
+option(NO_AVX512 "Do not pass -mavx512f" OFF)
+set(AVX512_FLAG "-mavx512f")
+if (NO_AVX512)
+    set(AVX512_FLAG "")
+endif()
+
 if (ENABLE_PROFILING)
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pg")
 endif()
@@ -34,9 +41,9 @@ if (CMAKE_BUILD_TYPE STREQUAL "Debug")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${W_CXX_FLAGS} ${OpenMP_CXX_FLAGS}")
 elseif (CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "Standard")
     # set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${W_CXX_FLAGS} ${OpenMP_CXX_FLAGS} -Ofast -mavx512f -march=native -mtune=native -DNDEBUG")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${W_CXX_FLAGS} ${OpenMP_CXX_FLAGS} -Ofast -mavx512f -march=native -mtune=native")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${W_CXX_FLAGS} ${OpenMP_CXX_FLAGS} -Ofast ${AVX512_FLAG} -march=native -mtune=native")
 elseif (CMAKE_BUILD_TYPE STREQUAL "MPI")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${W_CXX_FLAGS} ${OpenMP_CXX_FLAGS} -Ofast -mavx512f -march=native -mtune=native")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${W_CXX_FLAGS} ${OpenMP_CXX_FLAGS} -Ofast ${AVX512_FLAG} -march=native -mtune=native")
     set(CMAKE_CXX_COMPILER ${MPI_CXX_COMPILER})
 endif()
 

@@ -13,6 +13,7 @@
 #include "heap.hpp"
 #include "IVFScan.hpp"
 #include "order.h"
+#include "runstats.h"
 
 namespace harmony {
 
@@ -20,7 +21,9 @@ class Index;
 
 using namespace std;
 
-const int presumeNq = 10000;
+// 作者原来是固定的 10000，--presume_nq 可以改小（按几个 query 留内存）
+inline int presumeNq = 10000;
+inline bool presumeNqOverridden = false;
 
 class Worker {
 private:
@@ -583,6 +586,35 @@ public:
             MPI_Send(skipRates.data(), info.blockCount, MPI_DOUBLE, 0, 0, MPI_COMM_WORLD); 
         }
     }
+
+    // ---- 测量 ----
+    // 记下这个 worker 在每个 block 里排第几（从 0 开始）。每个 block 的次序不同，所以要分开记。在 init 之后调用
+    void fillChainPos() {
+        chainPos.assign(info.blockCount, 0);
+        for (size_t block = 0; block < info.blockCount; block++) {
+            const auto& chain = blockSearchOrder.searchedWorkerOrder[block];
+            for (size_t i = 0; i < chain.size(); i++) {
+                if ((size_t)chain[i] == info.rankInsideTeam) {
+                    chainPos[block] = (int)i;
+                    break;
+                }
+            }
+        }
+    }
+    // 这个 worker 在 blockId 里排第几（太大就算进最后一格）
+    int chainBucket(size_t blockId) const {
+        int pos = chainPos[blockId];
+        return (pos >= kMaxChainPos) ? kMaxChainPos - 1 : pos;
+    }
+    std::vector<int> chainPos;  // 每个 block 里排第几
+    // 下面按位置分开统计，意思见 runstats.h 的 WorkerStat
+    long long skipByPos[kMaxChainPos] = {0};
+    long long compareByPos[kMaxChainPos] = {0};
+    long long prunedByPos[kMaxChainPos] = {0};
+    long long dimsEvalByPos[kMaxChainPos] = {0};
+    long long bytesByPos[kMaxChainPos] = {0};
+    long long heapBytesByPos[kMaxChainPos] = {0};
+    long long bytesFwd = 0;
 
     idx_t totalSkip = 0;
     idx_t totalCompare = 0;

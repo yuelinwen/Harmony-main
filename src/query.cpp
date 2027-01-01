@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "measure.h"
 #include "tribase.h"
 #include "utils.h"
 
@@ -38,6 +39,7 @@ int workerMain(int rank, bool cut, Index::SearchMode mode, bool blockSend, bool 
     } else {
         GroupWorker worker;
         worker.init(rank, blockSend);
+        worker.fillChainPos();  // 测量：记下自己在每个 block 里排第几
         worker.receiveQuery();
         worker.search(cut, minorCut);
         // node.postSearch();
@@ -67,6 +69,18 @@ int main(int argc, char* argv[]) {
         .help("optimization levels");
     program.add_argument("--train_only").default_value(false).implicit_value(true).help("train only");
     program.add_argument("--cache").default_value(false).implicit_value(true).help("use cached index");
+    // 测量：建好的索引不存到硬盘（硬盘不够时用）。搜索用的是内存里的索引，结果不变
+    program.add_argument("--no_save_index")
+        .default_value(false)
+        .implicit_value(true)
+        .help("do not write a newly built Harmony or Faiss index to disk (search unchanged; --cache then finds "
+              "nothing to load next run)");
+    // 测量：作者按 10000 个 query 给 worker 留内存，数据大时会不够。这里可以改小；如果不够放，程序会报错停止
+    program.add_argument("--presume_nq")
+        .default_value(0)
+        .scan<'i', int>()
+        .help("size worker buffers for this many queries instead of the authors' 10000 (0 = keep 10000); "
+              "must be >= the query count");
     program.add_argument("--sub_nprobe_ratio")
         .default_value(1.0f)
         .help("ratio of the number of subNNs to the number of clusters")
@@ -157,12 +171,54 @@ int main(int argc, char* argv[]) {
         .help("")
         .default_value(1.0f)
         .scan<'f', float>();
+    // 测量：方法的名字，每次运行只能选一个。--baseline = 作者原来的搜索，也是默认值。
+    // 以后加新方法时，在这里加一个参数，并写进下面的 kVariants
+    program.add_argument("--baseline")
+        .help("variant: the authors' original Harmony search (hybrid vector + dimension partition); "
+              "the default when no variant flag is given")
+        .default_value(false)
+        .implicit_value(true);
+    program.add_argument("--measurements_dir")
+        .help("folder the measurement CSVs are appended to; default <benchmarks_path>/<dataset>/result/measurements")
+        .default_value(std::string(""));
+    // 测量：检查结果用，不影响搜索
+    program.add_argument("--result_diag")
+        .help("print a hash of the returned ids and one line per worker")
+        .default_value(false)
+        .implicit_value(true);
+    program.add_argument("--result_dump")
+        .help("write the returned ids (nq x k int64) to this file")
+        .default_value(std::string(""));
     try {
         program.parse_args(argc, argv);
     } catch (const std::runtime_error& err) {
         std::cerr << err.what() << std::endl;
         std::cerr << program;
         return 1;
+    }
+
+    if (int p = program.get<int>("presume_nq"); p != 0) {
+        if (p < 0) {
+            std::cerr << "--presume_nq must be positive" << std::endl;
+            return 1;
+        }
+        presumeNq = p;
+        presumeNqOverridden = true;
+    }
+    // 测量：这次运行用哪个方法
+    static const char* kVariants[] = {"baseline"};
+    std::string variant;
+    for (const char* v : kVariants) {
+        if (program.get<bool>(v)) {
+            if (!variant.empty()) {
+                std::cerr << "pick one variant, got --" << variant << " and --" << v << std::endl;
+                return 1;
+            }
+            variant = v;
+        }
+    }
+    if (variant.empty()) {
+        variant = "baseline";
     }
 
     int pro;
@@ -173,6 +229,9 @@ int main(int argc, char* argv[]) {
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &workerCount);
     workerCount--;
+    if (rank == 0) {
+        std::cout << "variant: " << variant << std::endl;
+    }
 
     bool disableOrderOptimize = program.get<bool>("disableOrderOpt");
     bool pruning = !program.get<bool>("disablePruning");
@@ -274,6 +333,11 @@ int main(int argc, char* argv[]) {
 
         bool train_only = program.get<bool>("train_only");
         bool cache = program.get<bool>("cache");
+        bool noSaveIndex = program.get<bool>("no_save_index");
+        if (noSaveIndex && train_only) {
+            std::cerr << "--no_save_index with --train_only would build an index and throw it away" << std::endl;
+            return 1;
+        }
         float sub_nprobe_ratio = program.get<float>("sub_nprobe_ratio");
 
         // std::string inBalanceString = inBalance ? "InBalance" : "";
@@ -284,6 +348,11 @@ int main(int argc, char* argv[]) {
         std::string groundtruth_path =
             std::format("{}/{}/result/groundtruth_{}.{}", benchmarks_path, dataset, k, output_format);
         // std::format("{}/{}/result/groundtruth_{}{}.{}", benchmarks_path, dataset, k, inBalanceString, output_format);
+        // 测量：CSV 放在哪里，默认和 log.csv 在同一个 result 文件夹
+        std::string measurementsDir = program.get<std::string>("measurements_dir");
+        if (measurementsDir.empty()) {
+            measurementsDir = std::format("{}/{}/result/measurements", benchmarks_path, dataset);
+        }
         std::string log_path;
         std::string log_path_simple;
         std::string tmp_csv_path = program.get<std::string>("csv");
@@ -468,7 +537,11 @@ int main(int argc, char* argv[]) {
                     double faiss_add_elapsed = warch_faiss.elapsedSeconds(true);
                     std::cout << std::format("add: {:.2f}s", faiss_add_elapsed) << std::endl;
                 }
-                faiss::write_index(index_faiss.get(), faiss_index_path.c_str());
+                if (!noSaveIndex) {
+                    faiss::write_index(index_faiss.get(), faiss_index_path.c_str());
+                } else {
+                    std::cout << "Faiss index not saved (--no_save_index)" << std::endl;
+                }
             } else {
                 if (verbose) {
                     std::cout << std::format("Load faiss index from {}", faiss_index_path) << std::endl;
@@ -542,6 +615,8 @@ int main(int argc, char* argv[]) {
                 for (size_t j = 0; j < loop; j++) {
                     index_faiss->search(nq, query.get(), k, tmp_faiss_dis.get(), tmp_faiss_labels.get());
                 }
+                // 测量：作者下面的 faiss_time 把算 recall 和 r2 的时间也算进去了，这里在搜索完马上读时间
+                double faiss_search_time = stopwatch.elapsedSeconds() / loop;
                 float recall = calculate_recall(tmp_faiss_labels.get(), tmp_faiss_dis.get(), ground_truth_I.get(),
                                                 ground_truth_D.get(), nq, k, metric);
                 float r2 = calculate_r2(tmp_faiss_labels.get(), tmp_faiss_dis.get(), ground_truth_I.get(),
@@ -549,6 +624,9 @@ int main(int argc, char* argv[]) {
                 faiss_time[i] = stopwatch.elapsedSeconds() / loop;
                 std::cout << std::format("Faiss nprobe: {} time: {} recall: {} r2: {}", nprobes[i], faiss_time[i],
                                          recall, r2)
+                          << std::endl;
+                std::cout << std::format("HFAISS nprobe={} qps={:.3f} time_s={:.6f} recall={:.6f}", nprobes[i],
+                                         nq / faiss_search_time, faiss_search_time, recall)
                           << std::endl;
                 faiss_time_output << std::format("{} {} {} {}", nprobes[i], faiss_time[i], recall, r2) << std::endl;
                 faiss_time_output.flush();
@@ -582,9 +660,13 @@ int main(int argc, char* argv[]) {
             if (verbose) {
                 std::cout << std::format("Index trained") << std::endl;
             }
-            index.save_index(index_path);
-            if (verbose) {
-                std::cout << std::format("Index saved to {}", index_path) << std::endl;
+            if (!noSaveIndex) {
+                index.save_index(index_path);
+                if (verbose) {
+                    std::cout << std::format("Index saved to {}", index_path) << std::endl;
+                }
+            } else {
+                std::cout << "Index not saved (--no_save_index)" << std::endl;
             }
         }
 
@@ -648,6 +730,20 @@ int main(int argc, char* argv[]) {
             stats.nlist = nlist;
             stats.nprobe = nprobe;
             stats.query_time = search_time;
+            // 测量：打印汇总（HSTATS、HPRUNE），并写进 CSV
+            printRunStats(index.lastWorkerStats, nq, search_time, recall);
+            writeMeasurements(index.lastWorkerStats, index.stalenessSum, index.stalenessMax, index.stalenessCount,
+                              index.noBoundCount, variant, teamCount, teamSize, groupCount, blockCount, nprobe, k, nq,
+                              d, search_time, recall, measurementsDir);
+            if (program.get<bool>("result_diag")) {
+                printf("HRESULT ids_hash=%016llx\n", hashLabels(labels, nq, k));
+                printWorkerStats(index.lastWorkerStats);
+            }
+            if (std::string dump = program.get<std::string>("result_dump"); !dump.empty()) {
+                std::ofstream out(dump, std::ios::binary);
+                out.write(reinterpret_cast<const char*>(labels), nq * k * sizeof(idx_t));
+            }
+            index.lastWorkerStats.clear();
             stats.faiss_query_time = f_time;
             stats.opt_level = opt_level;
             stats.recall = recall;

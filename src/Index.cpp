@@ -335,6 +335,11 @@ void Index::preSearch(size_t nb, size_t workerCount, size_t blockCount, size_t w
 }
 
 void Index::postSearch() {
+    if (param->mode == SearchMode::DIVIDE_GROUP) {
+        // 测量：收每个 worker 的数字（对应 GroupWorker::search 的最后）
+        WorkerStat mine;
+        lastWorkerStats = gatherWorkerStats(mine, 0, (int)workerCount + 1);
+    }
     if (param->mode == SearchMode::DIVIDE_DIM) {
         if (param->pruning) {
             cout << "Analyse skip rate" << endl;
@@ -1124,6 +1129,16 @@ void Index::search_group_master(size_t n, const float* queries, size_t k, float*
     MPI_Bcast(heapTops.get(), n, MPI_FLOAT, 0, MPI_COMM_WORLD);
     init_result(METRIC_L2, n * k, distances, labels);
 
+    // 测量：记下每个 query 发出去的阈值，等结果回来后看它松了多少
+    sentThreshold.assign(n, 0.0f);
+    for (size_t i = 0; i < n; i++) {
+        sentThreshold[i] = heapTops[i];
+    }
+    stalenessSum.assign(param->teamCount, 0.0);
+    stalenessMax.assign(param->teamCount, 0.0);
+    stalenessCount.assign(param->teamCount, 0);
+    noBoundCount.assign(param->teamCount, 0);
+
     watch.print("Query preparation complete, starting to receive results");
 
     bool first = false;
@@ -1154,8 +1169,47 @@ void Index::search_group_master(size_t n, const float* queries, size_t k, float*
 
             recvWatch.print(format("Received all blocks for team {} group {}", teamId, groupId));
 
+            // 测量：这个 team 是第几个算这个 group 的（第一个用预热的阈值，后面的用前一个 team 的结果）
+            size_t stage = 0;
+            {
+                const auto& chain = groupSearchOrder.searchedWorkerOrder[groupId];
+                for (size_t i = 0; i < chain.size(); i++) {
+                    if ((size_t)chain[i] == teamId) {
+                        stage = i;
+                        break;
+                    }
+                }
+            }
+            double gapSum = 0;
+            double gapMax = 0;
+            long long gapCount = 0;
+            long long noBound = 0;
             for (size_t q = groupId * groupSize; q < (groupId + 1) * groupSize; q++) {
+                float sent = sentThreshold[q];
+                float after = distances[q * k];
+                // top-k 没找够 k 个时阈值是一个极大的数，等于没有阈值，单独计数
+                const float kNoBound = 1e30f;
+                if (!(sent < kNoBound)) {
+                    noBound++;
+                } else if (std::isfinite(after) && after > 0.0f && after < kNoBound && sent >= after) {
+                    double gap = ((double)sent - (double)after) / (double)after;
+                    gapSum += gap;
+                    gapCount++;
+                    if (gap > gapMax) {
+                        gapMax = gap;
+                    }
+                }
                 heapTops[q] = distances[q * k];
+            }
+            // 几个 team 同时运行，所以要加锁
+#pragma omp critical(staleness)
+            {
+                stalenessSum[stage] += gapSum;
+                stalenessCount[stage] += gapCount;
+                noBoundCount[stage] += noBound;
+                if (gapMax > stalenessMax[stage]) {
+                    stalenessMax[stage] = gapMax;
+                }
             }
 
             size_t receiverTeam = groupSearchOrder.sendNextWorker[teamId][groupId];
@@ -1168,6 +1222,10 @@ void Index::search_group_master(size_t n, const float* queries, size_t k, float*
                     MPI_Send(heapTops.get() + q, groupSize, MPI_FLOAT, rank, 0, MPI_COMM_WORLD);
                     MPI_Send(distances + q * k, groupSize * k, MPI_FLOAT, rank, 0, MPI_COMM_WORLD);
                     MPI_Send(labels + q * k, groupSize * k, MPI_INT64_T, rank, 0, MPI_COMM_WORLD);
+                }
+                // 测量：下一个 team 用的阈值
+                for (size_t j = 0; j < groupSize; j++) {
+                    sentThreshold[q + j] = heapTops[q + j];
                 }
                 recvWatch.print(format("Sent heap for group {} to team {}", groupId, receiverTeam));
             }

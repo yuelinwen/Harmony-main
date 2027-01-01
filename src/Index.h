@@ -146,6 +146,16 @@ class Index {
     vector<size_t> ivfCounts;
     std::unique_ptr<idx_t[]> listidqueries;
     double trainTime = 0, addTime = 0, preSearchTime = 0;
+    // ---- 测量 ----
+    // 每个 worker 的数字，postSearch 里收到
+    std::vector<WorkerStat> lastWorkerStats;
+    // 阈值松多少：发给 team 的阈值，比它算完后的阈值大百分之几。每一轮一个数
+    std::vector<float> sentThreshold;
+    std::vector<double> stalenessSum;
+    std::vector<double> stalenessMax;
+    std::vector<long long> stalenessCount;
+    // 没有阈值可用的 query 数（前面没找够 k 个）
+    std::vector<long long> noBoundCount;
 };
 
 }  // namespace harmony

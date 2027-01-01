@@ -743,6 +743,11 @@ void GroupWorker::init(int rank, bool blockSend) {
             distancesForBlocks[i][j] = std::make_unique<float[]>(blockDistancesSize);
         }
     }
+    if (presumeNqOverridden) {
+        cout << format("presume_nq {}: {} distance buffers of {} floats ({:.2f} GB)", presumeNq,
+                       info.groupCount * info.blockCount, blockDistancesSize,
+                       info.groupCount * info.blockCount * blockDistancesSize * 4.0 / 1e9) << endl;
+    }
 
 
     disRequests = vector<vector<MPI_Request>>(info.blockCount);
@@ -843,7 +848,27 @@ void GroupWorker::search(bool cut, bool minorCut) {
     totalWatch.print(format("node({}) finished all group searches, waitTime {:.3f}s {:.2f}% searchTime {:.3f}s {:.2f}% otherTime {:.3f}s {:.2f}%", 
         rank, waitTime, 100 * waitTime / totalTime, searchTime, 100 * searchTime / totalTime, otherTime, 100 * otherTime / totalTime));
 
-    
+    // 测量：上面的打印是关着的，所以把数字发给 master（对应 Index::postSearch）
+    WorkerStat stat;
+    stat.waitTime = waitTime;
+    stat.searchTime = searchTime;
+    stat.totalTime = totalTime;
+    stat.totalSkip = (long long)totalSkip;
+    stat.totalCompare = (long long)totalCompare;
+    stat.bytesFwd = bytesFwd;
+    stat.maxRssKb = maxRssKb();
+    stat.teamId = (long long)info.teamId;
+    stat.rankInsideTeam = (long long)info.rankInsideTeam;
+    stat.blockDim = (long long)info.block_dim;
+    for (int p = 0; p < kMaxChainPos; p++) {
+        stat.skipByPos[p] = skipByPos[p];
+        stat.prunedByPos[p] = prunedByPos[p];
+        stat.dimsEvalByPos[p] = dimsEvalByPos[p];
+        stat.compareByPos[p] = compareByPos[p];
+        stat.bytesByPos[p] = bytesByPos[p];
+        stat.heapBytesByPos[p] = heapBytesByPos[p];
+    }
+    gatherWorkerStats(stat, (int)rank, (int)info.workerCount + 1);
 }
 size_t GroupWorker::getSender(idx_t groupId, idx_t blockId) {
     if(blockSearchOrder.getRecvPrevWorker(info.rankInsideTeam, blockId) == 0) {
@@ -872,6 +897,12 @@ void GroupWorker::searchGroup(idx_t groupId)
     for (size_t blockId = 0; blockId < info.blockCount; blockId++) {
         size_t sender = getSender(groupId, blockId);
         if(sender != 0) {
+            if (presumeNqOverridden && getBlockQueryCompareSize(groupId, blockId) > (idx_t)blockDistancesSize) {
+                cerr << format("--presume_nq {} too small: group {} block {} needs {} floats, buffer holds {}",
+                               presumeNq, groupId, blockId, getBlockQueryCompareSize(groupId, blockId),
+                               blockDistancesSize) << endl;
+                MPI_Abort(MPI_COMM_WORLD, 1);
+            }
             MPI_Irecv(distancesForBlocks[groupId][blockId].get(), getBlockQueryCompareSize(groupId, blockId), MPI_FLOAT, sender, getTag(groupId, blockId, info.blockCount), MPI_COMM_WORLD, &disRequests[blockId][0]);
             // MPI_Irecv(distanceBufferPool->getBuffer(blockId), getTotalQueryCompareSize(blockId), MPI_FLOAT, sender, blockId, MPI_COMM_WORLD, &disRequests[blockId]);
             // bool suc = distanceBufferPool->IRecv(blockId, getTotalQueryCompareSize(blockId), sender, disRequests[blockId]);
@@ -901,6 +932,7 @@ void GroupWorker::searchGroup(idx_t groupId)
                 MPI_Wait(&sendRequests[blockId], MPI_STATUS_IGNORE);
                 waitTime += watch.watch.elapsedSeconds();
                 watch.print(format("node({}) block {} MPI_Wait", rank, blockId));
+                watch.reset();  // 测量：归零，不然这段等待下次会再算一遍
             }
 
         } else {
@@ -931,6 +963,7 @@ void GroupWorker::searchGroup(idx_t groupId)
                     MPI_Wait(&sendRequests[blockId], MPI_STATUS_IGNORE);
                     waitTime += watch.watch.elapsedSeconds();
                     watch.print(format("node({}) block {} MPI_Wait", rank, blockId));
+                    watch.reset();  // 测量：归零，不然这段等待下次会再算一遍
                 }
             } else {
                 failCount++;
@@ -1037,9 +1070,11 @@ void GroupWorker::searchBlock(size_t blockId, size_t groupId) {
     MyStopWatch searchWatch(false, "searchBlock");
 
     size_t skip = 0;
+    size_t pruned = 0;  // 测量：在这里被剪掉的数量
+    size_t dims = 0;      // 测量：真正算了几维
 
     size_t nt = std::min(static_cast<size_t>(omp_get_max_threads()), blockSize);
-#pragma omp parallel for reduction(+:skip)
+#pragma omp parallel for reduction(+:skip,pruned,dims)
     for (size_t q = queryStart; q < queryStart + blockSize; q++) {
         size_t queryOffset =
             queryCompareSizePreSum[q] - queryCompareSizePreSum[queryStart];  // Offset for storing the result of query q
@@ -1078,8 +1113,10 @@ void GroupWorker::searchBlock(size_t blockId, size_t groupId) {
                                 for(int check = 0; check < numCheck; check++) {
                                     if(check == numCheck - 1) {
                                         dis += calculatedEuclideanDistance(query + checkDim * check, candicate + checkDim * check, info.block_dim- check * checkDim);
+                                        dims += info.block_dim - check * checkDim;
                                     } else {
                                         dis += calculatedEuclideanDistance(query + checkDim * check, candicate + checkDim * check, checkDim);
+                                        dims += checkDim;
                                         if(dis > heapTops[q]) {
                                             dis = INFINITY;
                                             // cutCount += numCheck - check - 1;
@@ -1092,6 +1129,7 @@ void GroupWorker::searchBlock(size_t blockId, size_t groupId) {
 
                                 if (distanceBuffer[queryOffset + curDistancePosition] > heapTops[q]) {
                                     distanceBuffer[queryOffset + curDistancePosition] = INFINITY;
+                                    pruned++;
                                 } else {
                                     if(shouldSendHeap(blockId)) {
                                         if (distanceBuffer[queryOffset + curDistancePosition] < simi[0]) {
@@ -1103,11 +1141,13 @@ void GroupWorker::searchBlock(size_t blockId, size_t groupId) {
                                 float dis = calculatedEuclideanDistance(querys.get() + q * info.block_dim,
                                                                         codes,
                                                                         info.block_dim);
+                                dims += info.block_dim;
 
                                 distanceBuffer[queryOffset + curDistancePosition] += dis;
 
                                 if (distanceBuffer[queryOffset + curDistancePosition] > heapTops[q]) {
                                     distanceBuffer[queryOffset + curDistancePosition] = INFINITY;
+                                    pruned++;
                                 } else {
                                     if(shouldSendHeap(blockId)) {
                                         if (distanceBuffer[queryOffset + curDistancePosition] < simi[0]) {
@@ -1138,6 +1178,7 @@ void GroupWorker::searchBlock(size_t blockId, size_t groupId) {
                         float dis = calculatedEuclideanDistance(query,
                                                                 index->lists[ivfId].get_candidate_codes() + v * info.block_dim,
                                                                 info.block_dim);
+                        dims += info.block_dim;
                         // cout << " " << queryOffset + curDistancePosition  << endl;
                         // assert(queryOffset + curDistancePosition < totalQueryCompareSize);
                         // distanceBuffer[queryOffset + curDistancePosition] += dis;
@@ -1169,6 +1210,13 @@ void GroupWorker::searchBlock(size_t blockId, size_t groupId) {
     skipRates[blockId] = (double)skip / totalQueryCompareSize * 100;
     totalCompare += totalQueryCompareSize;
 
+    // 测量：按这个 worker 在 block 里排第几，分开记
+    const int pos = chainBucket(blockId);
+    skipByPos[pos] += (long long)skip;
+    prunedByPos[pos] += (long long)pruned;
+    compareByPos[pos] += (long long)totalQueryCompareSize;
+    dimsEvalByPos[pos] += (long long)dims;
+
     // Print that the data transmission for this block is starting
     uniWatch.print(
         format("worker({}) -> block({}) -> worker({}) transmission started", rank, blockId, getReceiver(groupId, blockId)), false);
@@ -1179,8 +1227,13 @@ void GroupWorker::searchBlock(size_t blockId, size_t groupId) {
         MPI_Send(distanceHeap[groupId].get() + blockId * blockSize * k, blockSize * k, MPI_FLOAT  , 0, tag, MPI_COMM_WORLD);
         MPI_Send(idHeap[groupId].get()       + blockId * blockSize * k, blockSize * k, MPI_INT64_T, 0, tag, MPI_COMM_WORLD);
         // init_result(METRIC_L2, blockSize * k, distanceHeap.get(), idHeap.get());
+        // 测量：发给 master 的 top-k 有多少字节
+        heapBytesByPos[pos] += (long long)blockSize * (long long)k * (long long)(sizeof(float) + sizeof(idx_t));
     } else {
         MPI_Isend(distanceBuffer, totalQueryCompareSize, MPI_FLOAT, getReceiver(groupId, blockId), tag, MPI_COMM_WORLD, &sendRequests[blockId]);
+        // 测量：每个向量传一个 float，被剪掉的也传
+        bytesFwd += (long long)totalQueryCompareSize * (long long)sizeof(float);
+        bytesByPos[pos] += (long long)totalQueryCompareSize * (long long)sizeof(float);
     }
     waitTime += watch.watch.elapsedSeconds();
     watch.print(format("worker({}) -> block({}) -> worker({}) transmission time", rank, blockId, getReceiver(groupId, blockId)));
