@@ -13,6 +13,8 @@
 #include <string>
 #include <vector>
 
+#include "adsampling.h"
+#include "dade_plug.h"  // 只能在这个 .cpp 里包含，原因见文件开头
 #include "measure.h"
 #include "tribase.h"
 #include "utils.h"
@@ -25,7 +27,9 @@ bool str_lower_equal(const std::string& a, const std::string& b) {
                       [](char a, char b) { return std::tolower(a) == std::tolower(b); });
 }
 
-int workerMain(int rank, bool cut, Index::SearchMode mode, bool blockSend, bool minorCut) {
+// adsCfg：用 --adsampling 时是它的设置，否则是 nullptr。dadeCfg：用 --dade-stripe 时是它的设置，否则是 nullptr
+int workerMain(int rank, bool cut, Index::SearchMode mode, bool blockSend, bool minorCut, const ads::Config* adsCfg,
+               const dadeplug::Config* dadeCfg) {
     if (mode == Index::SearchMode::DIVIDE_IVF) {
         BaseWorker worker;
         worker.init(rank);
@@ -37,9 +41,26 @@ int workerMain(int rank, bool cut, Index::SearchMode mode, bool blockSend, bool 
         node.search(cut);
         node.postSearch();
     } else {
+        dadeplug::Tables dadeTables;
+        if (dadeCfg != nullptr) {
+            dadeplug::bcastTables(dadeTables);  // 收 master 发来的特征值和误差表
+        }
         GroupWorker worker;
         worker.init(rank, blockSend);
         worker.fillChainPos();  // 测量：记下自己在每个 block 里排第几
+        // ADSampling 和 DADE：先算好每个 block 要在哪几维判断、r 乘多少
+        const size_t blockDim = worker.info.block_dim;
+        if (adsCfg != nullptr) {
+            const float epsilon0 = adsCfg->epsilon0;
+            std::vector<std::vector<ads::Test>> tests;
+            for (int pos : worker.chainPos)
+                tests.push_back(ads::buildTests(pos * blockDim, blockDim, worker.info.teamSize * blockDim,
+                                                adsCfg->deltaD,
+                                                [&](int D, int i) { return ads::ratio(D, i, epsilon0); }));
+            worker.setTests(std::move(tests));
+        } else if (dadeCfg != nullptr) {
+            worker.setTests(dadeplug::stripeTests(dadeTables, worker.chainPos, blockDim, dadeCfg->deltaD));
+        }
         worker.receiveQuery();
         worker.search(cut, minorCut);
         // node.postSearch();
@@ -178,6 +199,44 @@ int main(int argc, char* argv[]) {
               "the default when no variant flag is given")
         .default_value(false)
         .implicit_value(true);
+    // ---- ADSampling（adsampling.h） ----
+    program.add_argument("--adsampling")
+        .help("variant: Harmony with ADSampling's early stop inside every worker's slice")
+        .default_value(false)
+        .implicit_value(true);
+    program.add_argument("--ads_eps0")
+        .help("--adsampling: epsilon0, larger = safer, prunes less")
+        .default_value(2.1f)
+        .scan<'f', float>();
+    program.add_argument("--ads_delta_d")
+        .help("--adsampling: dimensions between two tests")
+        .default_value(32ul)
+        .action([](const std::string& value) -> size_t { return std::stoul(value); });
+    program.add_argument("--ads_seed")
+        .help("--adsampling: seed of the random rotation")
+        .default_value(0u)
+        .scan<'u', unsigned>();
+    // ---- DADE stripe（dade_plug.h、order.h） ----
+    program.add_argument("--dade-stripe")
+        .help("variant: DADE's early stop with striped storage, so every candidate walks the most important PCA "
+              "dims first; needs the files from scripts/dade/ and at least 2 workers per team")
+        .default_value(false)
+        .implicit_value(true);
+    program.add_argument("--stripe_compact")
+        .help("--dade-stripe: forward only the candidates that are not pruned yet")
+        .default_value(false)
+        .implicit_value(true);
+    program.add_argument("--dade_ps")
+        .help("--dade-stripe: significance, picks E/<ps>.fvecs")
+        .default_value(0.1f)
+        .scan<'f', float>();
+    program.add_argument("--dade_delta_d")
+        .help("--dade-stripe: dimensions between two tests")
+        .default_value(32ul)
+        .action([](const std::string& value) -> size_t { return std::stoul(value); });
+    program.add_argument("--dade_dir")
+        .help("--dade-stripe: folder with P.fvecs, LMD.fvecs and E/; default <benchmarks_path>/<dataset>/dade")
+        .default_value(std::string(""));
     program.add_argument("--measurements_dir")
         .help("folder the measurement CSVs are appended to; default <benchmarks_path>/<dataset>/result/measurements")
         .default_value(std::string(""));
@@ -206,7 +265,7 @@ int main(int argc, char* argv[]) {
         presumeNqOverridden = true;
     }
     // 测量：这次运行用哪个方法
-    static const char* kVariants[] = {"baseline"};
+    static const char* kVariants[] = {"baseline", "adsampling", "dade-stripe"};
     std::string variant;
     for (const char* v : kVariants) {
         if (program.get<bool>(v)) {
@@ -219,6 +278,45 @@ int main(int argc, char* argv[]) {
     }
     if (variant.empty()) {
         variant = "baseline";
+    }
+
+    // ---- ADSampling 和 DADE stripe 的设置。每个进程读的参数一样，所以不用再广播 ----
+    const bool adsampling = (variant == "adsampling");
+    dadeStripe = (variant == "dade-stripe");
+    stripeCompact = program.get<bool>("stripe_compact");
+    ads::Config adsCfg;
+    adsCfg.epsilon0 = program.get<float>("ads_eps0");
+    adsCfg.deltaD = program.get<size_t>("ads_delta_d");
+    adsCfg.seed = program.get<unsigned>("ads_seed");
+    dadeplug::Config dadeCfg;
+    dadeCfg.ps = program.get<float>("dade_ps");
+    dadeCfg.deltaD = program.get<size_t>("dade_delta_d");
+    dadeCfg.dir = program.get<std::string>("dade_dir");
+    if (dadeCfg.dir.empty()) {
+        dadeCfg.dir = program.get<std::string>("benchmarks_path") + "/" + program.get<std::string>("dataset") + "/dade";
+    }
+    // 不能一起用的参数，直接报错，免得跑出来的结果和想的不一样
+    std::string wrong;
+    for (const char* f : {"--ads_eps0", "--ads_delta_d", "--ads_seed"})
+        if (!adsampling && program.is_used(f)) wrong = std::string(f) + " only applies to --adsampling";
+    for (const char* f : {"--stripe_compact", "--dade_ps", "--dade_delta_d", "--dade_dir"})
+        if (!dadeStripe && program.is_used(f)) wrong = std::string(f) + " only applies to --dade-stripe";
+    if (adsampling || dadeStripe) {
+        if (program.get<std::string>("--mode") != "group") wrong = "--" + variant + " needs --mode group";
+        for (const char* f : {"disablePruning", "minorCut", "run_faiss"})
+            if (program.get<bool>(f)) wrong = "--" + variant + " cannot be combined with --" + f;
+        if (stripeCompact && program.get<bool>("blockSend"))
+            wrong = "--stripe_compact always sends without blocking, so it cannot be combined with --blockSend";
+        if (adsCfg.deltaD == 0 || !(adsCfg.epsilon0 >= 0.0f)) wrong = "--ads_delta_d must be > 0 and --ads_eps0 >= 0";
+        if (dadeCfg.deltaD == 0 || !(dadeCfg.ps > 0.0f && dadeCfg.ps < 1.0f))
+            wrong = "--dade_delta_d must be > 0 and --dade_ps in (0, 1)";
+    }
+    if (!wrong.empty()) {
+        std::cerr << wrong << std::endl;
+        return 1;
+    }
+    if (stripeCompact) {
+        variant = "dade-stripe-compact";  // CSV 里用这个名字，和不带 compact 的分开
     }
 
     int pro;
@@ -283,12 +381,17 @@ int main(int argc, char* argv[]) {
             cerr << "groupCount < teamCount" << endl;
             return 1;
         }
+        if (dadeStripe && teamSize < 2) {
+            cerr << "--dade-stripe needs at least 2 workers per team" << endl;
+            return 1;
+        }
     }
 
     if (rank != 0) {
         if (!run_faiss) {
             MPI_Barrier(MPI_COMM_WORLD);
-            workerMain(rank, pruning, searchMode, blockSend, minorCut);
+            workerMain(rank, pruning, searchMode, blockSend, minorCut, adsampling ? &adsCfg : nullptr,
+                       dadeStripe ? &dadeCfg : nullptr);
         }
     } else {
 
@@ -674,6 +777,40 @@ int main(int argc, char* argv[]) {
             return 0;
         }
 
+        // ---- ADSampling 和 DADE stripe：搜索前，把底库向量、簇中心、query 都旋转一次 ----
+        // 在索引存盘之后做，所以硬盘上的索引不变，其他方法还能用。
+        // 旋转底库是一次性的准备，不算进搜索时间；旋转 query 算进每次搜索（两篇论文的代码都这样算）
+        double queryRotateSec = 0;    // 旋转全部 query 用了几秒
+        dadeplug::Tables dadeTables;  // DADE 的特征值和误差表，第一次搜索前发给 worker
+        bool dadeSent = false;
+        if (adsampling || dadeStripe) {
+            std::vector<float> P;  // 旋转矩阵
+            if (adsampling) {
+                P = ads::randomOrthogonal(d, adsCfg.seed);
+            } else {
+                if (d % teamSize != 0) {  // 误差表是按全部 d 维算的，不能像 Harmony 那样丢掉最后几维
+                    std::cerr << "--dade-stripe: d=" << d << " must be divisible by the team size " << teamSize
+                              << std::endl;
+                    MPI_Abort(MPI_COMM_WORLD, 1);
+                }
+                try {
+                    P = dadeplug::loadFiles(dadeCfg, d, dadeTables);
+                } catch (const std::exception& e) {
+                    std::cerr << "--dade-stripe: error: " << e.what() << std::endl;
+                    MPI_Abort(MPI_COMM_WORLD, 1);
+                }
+            }
+            Stopwatch rotateWatch;
+            index.rotate(P);
+            double baseRotateSec = rotateWatch.elapsedSeconds();
+            rotateWatch.reset();
+            ads::rotateRows(query.get(), nq, d, P);
+            queryRotateSec = rotateWatch.elapsedSeconds();
+            cout << std::format("{}: rotated base in {:.3f}s, {} queries in {:.6f}s (added to every search)", variant,
+                                baseRotateSec, nq, queryRotateSec)
+                 << endl;
+        }
+
         auto doSearch = [&](auto nprobe, auto opt_level, auto ratio, auto early_stop_flag, auto f_time,
                             float* distances, idx_t* labels, Index::Param* param) -> Stats {
             auto path = std::format("{}/{}/index/index_nlist_{}_{}.index", benchmarks_path, dataset, nlist,
@@ -719,6 +856,7 @@ int main(int argc, char* argv[]) {
                 }
                 search_time = stopwatch.elapsedSeconds() / loop;
                 index.postSearch();
+                search_time += queryRotateSec;  // ADSampling 和 DADE 旋转 query 的时间；其他方法是 0
             }
 
             float recall =
@@ -796,6 +934,10 @@ int main(int argc, char* argv[]) {
                     // std::cout << RESET;
 
                     MPI_Barrier(MPI_COMM_WORLD);
+                    if (dadeStripe && !dadeSent) {  // worker 过了这个 barrier 就在等这两张表
+                        dadeplug::bcastTables(dadeTables);
+                        dadeSent = true;
+                    }
 
                     Index::Param param;
                     param.orderOptimize = !disableOrderOptimize;

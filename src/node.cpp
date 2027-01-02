@@ -698,8 +698,10 @@ void GroupWorker::init(int rank, bool blockSend) {
     }
     watch.print("lists");
         
+    vector<std::unique_ptr<size_t[]>> stripeIds(info.nlist);  // --dade-stripe：先收到这里，placeStripes 再放好
     for (size_t i = info.startIVFId; i < info.startIVFId + info.ivfCount; i++) {
-        MPI_Recv(index->lists[i].candidate_id.get(), listSizes[i] * sizeof(size_t), MPI_BYTE, 0, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+        if (dadeStripe) stripeIds[i] = std::make_unique<size_t[]>(listSizes[i]);
+        MPI_Recv(dadeStripe ? stripeIds[i].get() : index->lists[i].candidate_id.get(), listSizes[i] * sizeof(size_t), MPI_BYTE, 0, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
     }
     // for (size_t i = info.startIVFId; i < info.startIVFId + info.ivfCount; i++) {
     //     MPI_Recv(index->lists[i].candidate_codes.get(), listSizes[i] * info.block_dim , MPI_FLOAT, 0, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
@@ -711,12 +713,14 @@ void GroupWorker::init(int rank, bool blockSend) {
         MPI_Recv(listCodesBuffer[i].get(), listSizes[i] * info.d , MPI_FLOAT, 0, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
     }
     for (size_t i = info.startIVFId; i < info.startIVFId + info.ivfCount; i++) {
+        if (dadeStripe) break;  // 由下面的 placeStripes 来存
         copy_n_partial_vector(listCodesBuffer[i].get(), index->lists[i].candidate_codes.get(), info.d, info.block_dim,
                               (info.rankInsideTeam - 1) * info.block_dim, listSizes[i]);
     }
 
     groupSearchOrder = SearchOrder(info.teamCount, info.groupCount, true);
-    blockSearchOrder = SearchOrder(info.teamSize, info.blockCount, true);
+    blockSearchOrder = makeBlockOrder(info.teamSize, queryBlocks());  // 没有 stripe 时和作者的一样
+    if (dadeStripe) placeStripes(stripeIds, listCodesBuffer);
 
     // Allocating memory
     index->originalQuery = std::make_unique<float[]>(presumeNq * info.d);
@@ -765,6 +769,31 @@ void GroupWorker::init(int rank, bool blockSend) {
 
 }
 
+// --dade-stripe：存好这个 worker 的数据（为什么这样存，见 order.h）。
+//   ids[i]、codes[i]  第 i 个簇的向量编号和完整向量，按原来的次序
+void GroupWorker::placeStripes(const vector<std::unique_ptr<size_t[]>>& ids,
+                               const vector<std::unique_ptr<float[]>>& codes) {
+    const size_t T = info.teamSize, B = info.block_dim;
+    // Step 1：这个 worker 在 stripe c 里排第几，就存第几段维度
+    stripeChunk.assign(T, 0);
+    for (size_t c = 0; c < T; c++) {
+        const auto& chain = blockSearchOrder.searchedWorkerOrder[c * queryBlocks()];
+        stripeChunk[c] = std::find(chain.begin(), chain.end(), (idx_t)info.rankInsideTeam) - chain.begin();
+    }
+    // Step 2：第 v 个向量属于 stripe v % T，同一个 stripe 的存在一起
+#pragma omp parallel for schedule(dynamic)
+    for (size_t i = info.startIVFId; i < info.startIVFId + info.ivfCount; i++) {
+        const size_t L = listSizes[i];
+        IVF& list = index->lists[i];
+        for (size_t v = 0; v < L; v++) {
+            const size_t c = v % T;
+            const size_t slot = stripeBegin(L, T, c) + v / T;  // 新的位置
+            std::copy_n(codes[i].get() + v * info.d + stripeChunk[c] * B, B, list.candidate_codes.get() + slot * B);
+            list.candidate_id[slot] = ids[i][v];
+        }
+    }
+}
+
 void GroupWorker::receiveQuery() {
 
     MPI_Barrier(MPI_COMM_WORLD); // Corresponds to the barrier at the end of preSearch
@@ -785,7 +814,8 @@ void GroupWorker::receiveQuery() {
     // uniWatch.print(format("node {} nq k {} ", rank, k), false);
 
     MPI_Bcast(index->originalQuery.get(), nq * info.d, MPI_FLOAT, 0, MPI_COMM_WORLD);
-    addQuerys(index->originalQuery.get(), nq);
+    // stripe 时每个 stripe 用的维度不同，所以直接用完整的 query（originalQuery），不取自己那段
+    if (!dadeStripe) addQuerys(index->originalQuery.get(), nq);
 
     // uniWatch.print(format("node {} querys", rank), false);
 
@@ -803,7 +833,29 @@ void GroupWorker::receiveQuery() {
     // printVector(queryCompareSizePreSum.get(), nq + 1, GREEN);
 
     groupSize = nq / info.groupCount;        
-    blockSize = groupSize / info.blockCount;
+    blockSize = groupSize / queryBlocks();
+
+    if (dadeStripe) {
+        const size_t T = info.teamSize;
+        // 每个 query 在每个 stripe 各有一个 top-k，先看留的内存够不够
+        if (T * groupSize * k > presumeK * presumeNq) {
+            cerr << "--dade-stripe: presumeK * presumeNq is too small for one heap per stripe" << endl;
+            MPI_Abort(MPI_COMM_WORLD, 1);
+        }
+        // 每个 stripe 里，前 q 个 query 一共要比较几个向量
+        stripePreSum.assign(T, std::vector<idx_t>(nq + 1, 0));
+        for (size_t c = 0; c < T; c++) {
+            for (size_t q = 0; q < nq; q++) {
+                idx_t s = 0;
+                for (size_t i = 0; i < info.nprobe; i++) {
+                    size_t ivfId = listidqueries[q * info.nprobe + i];
+                    if (ivfId >= info.startIVFId && ivfId < info.startIVFId + info.ivfCount)
+                        s += stripeSize(listSizes[ivfId], T, c);
+                }
+                stripePreSum[c][q + 1] = stripePreSum[c][q] + s;
+            }
+        }
+    }
 
     // cout << "finish receive query" << endl;
     uniWatch.print(format("node {} finish Receving", rank), false);
@@ -837,7 +889,10 @@ void GroupWorker::search(bool cut, bool minorCut) {
             
         }
 
-        searchGroup(groupId);
+        if (stripeCompact)
+            searchGroupCompact(groupId);  // --stripe_compact
+        else
+            searchGroup(groupId);
 
         reset();
     }
@@ -983,7 +1038,11 @@ void GroupWorker::searchGroup(idx_t groupId)
                 MPI_Wait(&sendRequests[blockId], MPI_STATUS_IGNORE);
             }
         }
-    } 
+    }
+    if (!heapRequests.empty()) {  // --dade-stripe：等 top-k 都发完
+        MPI_Waitall((int)heapRequests.size(), heapRequests.data(), MPI_STATUSES_IGNORE);
+        heapRequests.clear();
+    }
 }
 
 void GroupWorker::single_thread_searchBlock(size_t n, size_t blockId, size_t groupId, float* queries, float* distanceBuffer, float* simi, idx_t* idxi, idx_t* listidqueries) {
@@ -1073,13 +1132,18 @@ void GroupWorker::searchBlock(size_t blockId, size_t groupId) {
     size_t pruned = 0;  // 测量：在这里被剪掉的数量
     size_t dims = 0;      // 测量：真正算了几维
 
+    const size_t stripe = dadeStripe ? blockId / queryBlocks() : 0;  // --dade-stripe：这个 blockId 是哪个 stripe
+    const idx_t* queryCompareSizePreSum = blockPreSum(blockId);      // 没有 stripe 时就是原来的 queryCompareSizePreSum
+
     size_t nt = std::min(static_cast<size_t>(omp_get_max_threads()), blockSize);
 #pragma omp parallel for reduction(+:skip,pruned,dims)
     for (size_t q = queryStart; q < queryStart + blockSize; q++) {
         size_t queryOffset =
             queryCompareSizePreSum[q] - queryCompareSizePreSum[queryStart];  // Offset for storing the result of query q
 
-        float* query = querys.get() + q * info.block_dim;
+        // stripe 时，取这个 stripe 对应的那段维度
+        float* query = dadeStripe ? index->originalQuery.get() + q * info.d + stripeChunk[stripe] * info.block_dim
+                                  : querys.get() + q * info.block_dim;
         float* simi = distanceHeap[groupId].get() + k * (q - queryStart + blockId * blockSize);
         idx_t* idxi = idHeap[groupId].get()       + k * (q - queryStart + blockId * blockSize);
         size_t curDistancePosition = 0;  /// Position within the result of a query vector
@@ -1092,7 +1156,13 @@ void GroupWorker::searchBlock(size_t blockId, size_t groupId) {
 
                 IVF& list = index->lists[ivfId];
 
-                for (size_t v = 0; v < listSizes[ivfId]; v++) {
+                // 算这个簇的第 vBegin 到 vEnd 个向量：原来是全部，stripe 时只算这个 stripe 的
+                size_t vBegin = 0, vEnd = listSizes[ivfId];
+                if (dadeStripe) {
+                    vBegin = stripeBegin(listSizes[ivfId], info.teamSize, stripe);
+                    vEnd = vBegin + stripeSize(listSizes[ivfId], info.teamSize, stripe);
+                }
+                for (size_t v = vBegin; v < vEnd; v++) {
 
                     const float* codes = list.get_candidate_codes() + v * info.block_dim;
 
@@ -1102,7 +1172,24 @@ void GroupWorker::searchBlock(size_t blockId, size_t groupId) {
                             skip++;
                         } else {
 
-                            if(minorCut) {
+                            if(adsOn) {
+                                // ADSampling 或 DADE：边算边判断，太远就标成 INFINITY，和原来的剪枝一样传下去。
+                                // 最后一个 worker 的最后一个判断点是全部维度，所以留下来的都是真实距离
+                                float run = distanceBuffer[queryOffset + curDistancePosition];
+                                if (ads::scanSlice(run, query, codes, adsTests[blockId], info.block_dim, heapTops[q],
+                                                   dims, calculatedEuclideanDistance)) {
+                                    distanceBuffer[queryOffset + curDistancePosition] = INFINITY;
+                                    pruned++;
+                                } else {
+                                    distanceBuffer[queryOffset + curDistancePosition] = run;
+                                    if(shouldSendHeap(blockId)) {
+                                        if (run < simi[0]) {
+                                            heap_replace_top<METRIC_L2>(k, simi, idxi, run, index->lists[ivfId].get_candidate_id()[v]);
+                                        }
+                                    }
+                                }
+
+                            } else if(minorCut) {
 
                                 float dis = distanceBuffer[queryOffset + curDistancePosition];
                                 auto candicate = codes;
@@ -1224,8 +1311,16 @@ void GroupWorker::searchBlock(size_t blockId, size_t groupId) {
     MyStopWatch watch(true);
     int tag = GroupWorker::getTag(groupId, blockId, info.blockCount);
     if(shouldSendHeap(blockId)) {
-        MPI_Send(distanceHeap[groupId].get() + blockId * blockSize * k, blockSize * k, MPI_FLOAT  , 0, tag, MPI_COMM_WORLD);
-        MPI_Send(idHeap[groupId].get()       + blockId * blockSize * k, blockSize * k, MPI_INT64_T, 0, tag, MPI_COMM_WORLD);
+        if (dadeStripe) {
+            // 这里不能用 MPI_Send 停下来等 master 收：stripe 的 block 更多，次序更容易乱，
+            // master 可能正在等另一个 block，而那个 block 又需要这个 worker 来算，就会互相等，卡死
+            heapRequests.resize(heapRequests.size() + 2);
+            MPI_Isend(distanceHeap[groupId].get() + blockId * blockSize * k, blockSize * k, MPI_FLOAT, 0, tag, MPI_COMM_WORLD, &heapRequests[heapRequests.size() - 2]);
+            MPI_Isend(idHeap[groupId].get() + blockId * blockSize * k, blockSize * k, MPI_INT64_T, 0, tag, MPI_COMM_WORLD, &heapRequests.back());
+        } else {
+            MPI_Send(distanceHeap[groupId].get() + blockId * blockSize * k, blockSize * k, MPI_FLOAT  , 0, tag, MPI_COMM_WORLD);
+            MPI_Send(idHeap[groupId].get()       + blockId * blockSize * k, blockSize * k, MPI_INT64_T, 0, tag, MPI_COMM_WORLD);
+        }
         // init_result(METRIC_L2, blockSize * k, distanceHeap.get(), idHeap.get());
         // 测量：发给 master 的 top-k 有多少字节
         heapBytesByPos[pos] += (long long)blockSize * (long long)k * (long long)(sizeof(float) + sizeof(idx_t));
@@ -1240,6 +1335,198 @@ void GroupWorker::searchBlock(size_t blockId, size_t groupId) {
 
     // Distance buffer should not be released until transmission is complete
     // distanceBufferPool->releaseBuffer(blockId);
+}
+
+// ---- --dade-stripe --stripe_compact ----
+// 存放、次序、判断点、结果都和 --dade-stripe 一样，只改了两点：
+//   1. 只把没被剪掉的向量传给下一个 worker。原来每个向量都传一个 float，被剪掉的也传
+//   2. 先算已经收到的 block，没有收到的时候才开始算自己排第 1 的 block，减少等待
+//
+// 传的消息由 32 位的数字组成：
+//   [每个 query 剩几个向量] [这些向量的位置] [这些向量的距离之和]
+// 位置 = 在这个 query 的所有向量里是第几个。
+// 如果剩下的太多，这样传反而更长，就按原来的方式传（每个向量一个 float）。收到的人看长度就知道是哪一种。
+
+// 算一个 group，代替 searchGroup
+void GroupWorker::searchGroupCompact(idx_t groupId) {
+    const size_t V = info.blockCount, T = info.teamSize;  // V = stripe 数 × block 数
+    compactOut.resize(V);
+
+    // Step 1：算出每个 block 里，每个 query 的向量从第几个位置开始
+    compactOffset.assign(V, vector<idx_t>(blockSize + 1, 0));
+#pragma omp parallel for
+    for (size_t j = 0; j < V; j++) {
+        const idx_t* preSum = blockPreSum(j);
+        const size_t q0 = getQueryOffset(groupId, j);
+        for (size_t i = 0; i <= blockSize; i++) compactOffset[j][i] = preSum[q0 + i] - preSum[q0];
+    }
+
+    // Step 2：先准备好接收所有从别的 worker 来的 block
+    vector<MPI_Request> recv(V, MPI_REQUEST_NULL), send(V, MPI_REQUEST_NULL), heapSend;
+    for (size_t j = 0; j < V; j++) {
+        if (compactOffset[j][blockSize] > (idx_t)blockDistancesSize) {
+            cerr << format("Error blockDistancesSize too small {} < {}", blockDistancesSize, compactOffset[j][blockSize]) << endl;
+            MPI_Abort(MPI_COMM_WORLD, 1);
+        }
+        if (size_t from = getSender(groupId, j); from != 0)
+            MPI_Irecv(distancesForBlocks[groupId][j].get(), (int)compactOffset[j][blockSize], MPI_UINT32_T, (int)from,
+                      getTag(groupId, j, V), MPI_COMM_WORLD, &recv[j]);
+    }
+
+    vector<char> done(V, 0);  // 哪些 block 算完了
+    size_t left = V;          // 还剩几个 block
+    MyStopWatch watch(true);
+    // 算一个 block，然后传出去。in、words = 收到的消息和长度；自己排第 1 时没有消息
+    auto run = [&](size_t j, const uint32_t* in, size_t words) {
+        waitTime += watch.watch.elapsedSeconds();
+        searchBlockCompact(j, groupId, in, words);
+        watch.reset();
+        if (!shouldSendHeap(j)) {  // 传给下一个 worker
+            MPI_Isend(compactOut[j].data(), (int)compactOut[j].size(), MPI_UINT32_T, (int)getReceiver(groupId, j),
+                      getTag(groupId, j, V), MPI_COMM_WORLD, &send[j]);
+            bytesFwd += (long long)compactOut[j].size() * 4;
+            bytesByPos[chainBucket(j)] += (long long)compactOut[j].size() * 4;
+        } else {  // 最后一个 worker：把 top-k 发给 master
+            // 不停下来等 master 收，原因见 searchBlock 的最后
+            heapSend.resize(heapSend.size() + 2);
+            MPI_Isend(distanceHeap[groupId].get() + j * blockSize * k, blockSize * k, MPI_FLOAT, 0, getTag(groupId, j, V), MPI_COMM_WORLD, &heapSend[heapSend.size() - 2]);
+            MPI_Isend(idHeap[groupId].get() + j * blockSize * k, blockSize * k, MPI_INT64_T, 0, getTag(groupId, j, V), MPI_COMM_WORLD, &heapSend.back());
+            heapBytesByPos[chainBucket(j)] += (long long)blockSize * (long long)k * (long long)(sizeof(float) + sizeof(idx_t));
+        }
+        done[j] = 1;
+        left--;
+    };
+
+    // Step 3：一直算到所有 block 都完成
+    while (left > 0) {
+        bool progress = false;
+        for (size_t j = 0; j < V; j++) {  // 先算已经收到的
+            if (done[j] || getSender(groupId, j) == 0) continue;
+            int here = 0, words = 0;
+            MPI_Status st;
+            MPI_Test(&recv[j], &here, &st);
+            if (!here) continue;
+            MPI_Get_count(&st, MPI_UINT32_T, &words);
+            run(j, reinterpret_cast<const uint32_t*>(distancesForBlocks[groupId][j].get()), (size_t)words);
+            progress = true;
+        }
+        for (size_t j = 0; j < V && !progress; j++) {  // 没有收到的，就算一个自己排第 1 的
+            if (done[j] || getSender(groupId, j) != 0) continue;
+            run(j, nullptr, 0);
+            progress = true;
+        }
+        if (!progress) usleep(100);
+    }
+
+    // Step 4：等所有消息都发完
+    MPI_Waitall((int)V, send.data(), MPI_STATUSES_IGNORE);
+    MPI_Waitall((int)heapSend.size(), heapSend.data(), MPI_STATUSES_IGNORE);
+    waitTime += watch.watch.elapsedSeconds();
+}
+
+// 算一个 block，代替 searchBlock。
+//   in、inWords  前一个 worker 传来的消息和长度；自己排第 1 时 in 是 nullptr
+// 结果：不是最后一个 worker 时，要传的消息在 compactOut[blockId]；是最后一个时，top-k 在 distanceHeap 和 idHeap
+void GroupWorker::searchBlockCompact(size_t blockId, size_t groupId, const uint32_t* in, size_t inWords) {
+    MyStopWatch searchWatch(false, "searchBlockCompact");
+    const size_t q0 = getQueryOffset(groupId, blockId), stripe = blockId / queryBlocks(), T = info.teamSize;
+    const vector<idx_t>& off = compactOffset[blockId];
+    const size_t total = off[blockSize];                            // 这个 block 一共有几个向量要比较
+    const bool tail = shouldSendHeap(blockId);                      // 是不是最后一个 worker
+    const bool dense = in != nullptr && inWords == total;           // 收到的是不是原来的方式（每个向量一个 float）
+    if (keptPos.size() < total) keptPos.resize(total), keptRun.resize(total);
+    keptCount.assign(blockSize, 0);
+
+    // Step 1：拆开收到的消息
+    vector<size_t> inOff(blockSize + 1, 0);  // 每个 query 剩下的向量，在消息里从第几个开始
+    const uint32_t* inPos = nullptr;         // 剩下的向量的位置
+    const float* inRun = nullptr;            // 距离之和
+    if (dense) {
+        inRun = reinterpret_cast<const float*>(in);
+    } else if (in != nullptr) {
+        for (size_t i = 0; i < blockSize; i++) inOff[i + 1] = inOff[i] + in[i];
+        inPos = in + blockSize;
+        inRun = reinterpret_cast<const float*>(inPos + inOff[blockSize]);
+    }
+
+    // Step 2：算距离。seen = 算了几个向量，pruned = 在这里剪掉几个，dims = 一共算了几维
+    size_t seen = 0, pruned = 0, dims = 0;
+#pragma omp parallel for reduction(+ : seen, pruned, dims)
+    for (size_t i = 0; i < blockSize; i++) {
+        const size_t q = q0 + i;
+        const float* query = index->originalQuery.get() + q * info.d + stripeChunk[stripe] * info.block_dim;
+        float* simi = distanceHeap[groupId].get() + k * (i + blockId * blockSize);
+        idx_t* idxi = idHeap[groupId].get() + k * (i + blockId * blockSize);
+        uint32_t* outPos = keptPos.data() + off[i];
+        float* outRun = keptRun.data() + off[i];
+        size_t out = 0;         // 这个 query 留下了几个向量
+        size_t base = 0;        // 当前的簇从第几个位置开始
+        size_t at = inOff[i];   // 读到消息里的第几个向量
+        for (size_t p = 0; p < info.nprobe; p++) {
+            const size_t ivfId = listidqueries[q * info.nprobe + p];
+            if (ivfId < info.startIVFId || ivfId >= info.startIVFId + info.ivfCount) continue;
+            const size_t n = stripeSize(listSizes[ivfId], T, stripe), first = stripeBegin(listSizes[ivfId], T, stripe);
+            const float* codes = index->lists[ivfId].get_candidate_codes() + first * info.block_dim;
+            // 算这个 stripe 里的第 v 个向量。run = 前面的 worker 算出的距离之和
+            auto one = [&](size_t v, float run) {
+                seen++;
+                if (ads::scanSlice(run, query, codes + v * info.block_dim, adsTests[blockId], info.block_dim, heapTops[q],
+                                   dims, calculatedEuclideanDistance)) {
+                    pruned++;
+                } else if (tail) {
+                    if (run < simi[0]) heap_replace_top<METRIC_L2>(k, simi, idxi, run, index->lists[ivfId].get_candidate_id()[first + v]);
+                } else {
+                    outPos[out] = (uint32_t)(base + v);
+                    outRun[out++] = run;
+                }
+            };
+            if (in == nullptr) {  // 自己排第 1：全部都算
+                for (size_t v = 0; v < n; v++) one(v, 0.0f);
+            } else if (dense) {   // 每个向量都有一个数，INFINITY 表示已经剪掉
+                for (size_t v = 0; v < n; v++)
+                    if (float run = inRun[off[i] + base + v]; run != INFINITY) one(v, run);
+            } else {              // 只有剩下的向量
+                for (; at < inOff[i + 1] && inPos[at] < base + n; at++) one(inPos[at] - base, inRun[at]);
+            }
+            base += n;
+        }
+        keptCount[i] = (uint32_t)out;
+    }
+
+    // Step 3：写好要传给下一个 worker 的消息
+    if (!tail) {
+        vector<size_t> o(blockSize + 1, 0);
+        for (size_t i = 0; i < blockSize; i++) o[i + 1] = o[i] + keptCount[i];
+        const size_t S = o[blockSize];  // 一共留下几个向量
+        vector<uint32_t>& msg = compactOut[blockId];
+        if (blockSize + 2 * S < total) {  // 只传剩下的
+            msg.resize(blockSize + 2 * S);
+            std::copy_n(keptCount.data(), blockSize, msg.data());
+            for (size_t i = 0; i < blockSize; i++) {
+                std::copy_n(keptPos.data() + off[i], keptCount[i], msg.data() + blockSize + o[i]);
+                std::copy_n(reinterpret_cast<const uint32_t*>(keptRun.data() + off[i]), keptCount[i], msg.data() + blockSize + S + o[i]);
+            }
+        } else {  // 剩下的太多，按原来的方式传
+            msg.resize(total);
+            float* d = reinterpret_cast<float*>(msg.data());
+#pragma omp parallel for
+            for (size_t i = 0; i < blockSize; i++) {
+                std::fill(d + off[i], d + off[i + 1], INFINITY);
+                for (size_t s = 0; s < keptCount[i]; s++) d[off[i] + keptPos[off[i] + s]] = keptRun[off[i] + s];
+            }
+        }
+    }
+
+    // 测量：和 searchBlock 记的一样
+    searchTime += searchWatch.watch.elapsedSeconds();
+    const int pos = chainBucket(blockId);
+    totalSkip += total - seen;
+    totalCompare += total;
+    skipRates[blockId] = total ? (double)(total - seen) / total * 100 : 0;
+    skipByPos[pos] += (long long)(total - seen);
+    prunedByPos[pos] += (long long)pruned;
+    compareByPos[pos] += (long long)total;
+    dimsEvalByPos[pos] += (long long)dims;
 }
 
 }  // namespace harmony

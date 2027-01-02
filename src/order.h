@@ -129,5 +129,34 @@ public:
     }
 };
 
+// ---- --dade-stripe 怎么存放数据（作者的 Harmony 没有） ----
+//
+// 问题：PCA 旋转后，最前面的维度最重要，先算它们才剪得快。但是 Harmony 里 worker 存的维度是固定的，
+// 而每个 block 从不同的 worker 开始，所以很多 block 先算到不重要的维度，剪不掉。
+//
+// 办法：计算的次序不变，改数据放在哪。设每个 team 有 T 个 worker：
+//   1. 每个簇的向量轮流分进 T 个 stripe：第 v 个向量放进 stripe v % T
+//   2. 算某个 stripe 时，排第 1 的 worker 存第 1 段 PCA 维度，排第 2 的存第 2 段……
+// 例：T = 2（从 1 开始数）
+//               worker 1 存       worker 2 存       计算次序
+//   stripe 1    第 1 段维度       第 2 段维度       worker 1 → worker 2
+//   stripe 2    第 2 段维度       第 1 段维度       worker 2 → worker 1
+// 这样每个向量都先算最重要的维度，每个 worker 也都轮到一次排第 1，负载一样。内存和 Harmony 一样多。
+//
+// 每个 stripe 都要和每个 query block 算一次，所以一个 group 里有 T × B 件事（B = --block）。
+// 代码里仍然用 blockId 来编号：blockId = stripe × B + query block（从 0 开始）。
+inline bool dadeStripe = false;     // --dade-stripe
+inline bool stripeCompact = false;  // --stripe_compact：只传没被剪掉的向量，见 node.cpp 的 searchGroupCompact
+
+// 一个有 L 个向量的簇分成 T 个 stripe：stripe c 有几个向量，从第几个位置开始存（同一个 stripe 的存在一起）
+inline size_t stripeSize(size_t L, size_t T, size_t c) { return L / T + (c < L % T ? 1 : 0); }
+inline size_t stripeBegin(size_t L, size_t T, size_t c) { return c * (L / T) + std::min(c, L % T); }
+
+// 一个 team 里每个 block 按什么次序经过 worker。
+// 用的都是作者的 SearchOrder；stripe 时只是 block 数变成 T × B，这样同一个 stripe 的 B 个 block 次序相同
+inline SearchOrder makeBlockOrder(size_t teamSize, size_t queryBlocks) {
+    return SearchOrder(teamSize, dadeStripe ? teamSize * queryBlocks : queryBlocks, true);
+}
+
 }  // namespace harmony
 #endif

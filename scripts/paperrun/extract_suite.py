@@ -5,7 +5,8 @@
 
 列的意思：
   section     faiss / even / skew0.8 / noprune / blocksend / noopt / build
-  method      1xN = Harmony-dimension，Nx1 = Harmony-vector，其他 = Harmony
+  method      作者的 Harmony：1xN = Harmony-dimension，Nx1 = Harmony-vector，其他 = Harmony
+              我们加的方法：adsampling、dade-stripe、dade-stripe-compact
   speedup     QPS ÷ 同一个 nprobe 的 Faiss QPS
   compute_s、comm_s、other_s   每个 worker 平均的计算、等待和传输、其他时间（论文 6.3.1）
   busy_skew   最忙的 worker 的计算时间 ÷ 平均
@@ -30,14 +31,16 @@ def fields(line):
     return {k: float(v) for k, v in (kv.split("=") for kv in line.split()[1:])}
 
 
-def method(layout):
+def method(layout, variant):
     if layout == "single":
         return "Faiss"
+    if variant != "baseline":
+        return variant
     teams, size = map(int, layout.split("x"))
     return "Harmony-dimension" if teams == 1 else "Harmony-vector" if size == 1 else "Harmony"
 
 
-# Step 1：读每个日志。runs[(数据集, 实验, 布局, k, nprobe)] = 每次重复的结果
+# Step 1：读每个日志。runs[(数据集, 实验, 方法, 布局, k, nprobe)] = 每次重复的结果
 runs, bad = {}, []
 logs = os.path.join(out, "logs")
 for ds in sorted(os.listdir(logs)):
@@ -46,17 +49,19 @@ for ds in sorted(os.listdir(logs)):
         if not m:
             continue
         section, layout, nprobe, k, _ = m.groups()
+        section, _, variant = section.partition("@")  # 例如 even@adsampling；没写方法就是 baseline
+        variant = variant or "baseline"
         with open(os.path.join(logs, ds, name), errors="replace") as f:
             lines = f.read().splitlines()
         if layout == "single":
             found = [fields(x) for x in lines if x.startswith("HFAISS ")]
             for r in found:
-                runs.setdefault((ds, section, layout, int(k), int(r["nprobe"])), []).append(r)
+                runs.setdefault((ds, section, variant, layout, int(k), int(r["nprobe"])), []).append(r)
         else:
             found = [fields(x) for x in lines if x.startswith("HSTATS ")]
             for r in found:
                 r["prune"] = [fields(x)["rate"] for x in lines if x.startswith("HPRUNE ")]
-                runs.setdefault((ds, section, layout, int(k), int(nprobe)), []).append(r)
+                runs.setdefault((ds, section, variant, layout, int(k), int(nprobe)), []).append(r)
         if section == "build":  # Harmony 打印 "train elapsed: 1.23s"，Faiss 打印 "train: 1.23s"
             for key in ("train", "add"):
                 t = [float(y[1]) for y in (re.match(rf"{key}(?: elapsed)?: ([\d.]+)s", x) for x in lines) if y]
@@ -67,12 +72,13 @@ for ds in sorted(os.listdir(logs)):
 
 # Step 2：取中位数，写成一行
 rows = []
-for (ds, section, layout, k, nprobe), rs in sorted(runs.items()):
+for (ds, section, variant, layout, k, nprobe), rs in sorted(runs.items()):
     mid = lambda key: median(r[key] for r in rs)
-    row = {"dataset": ds, "section": section, "method": method(layout), "layout": layout, "k": k, "nprobe": nprobe,
+    row = {"dataset": ds, "section": section, "method": method(layout, variant), "layout": layout, "k": k,
+           "nprobe": nprobe,
            "reps": len(rs), "qps": f"{mid('qps'):.1f}", "qps_min": f"{min(r['qps'] for r in rs):.1f}",
            "qps_max": f"{max(r['qps'] for r in rs):.1f}", "recall": f"{mid('recall'):.4f}"}
-    faiss = runs.get((ds, "faiss", "single", k, nprobe))
+    faiss = runs.get((ds, "faiss", "baseline", "single", k, nprobe))
     if faiss and section == "even":
         row["speedup"] = f"{mid('qps') / median(r['qps'] for r in faiss):.2f}"
     if section == "build":

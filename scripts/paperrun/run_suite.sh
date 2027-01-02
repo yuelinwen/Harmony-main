@@ -9,8 +9,8 @@
 #   even      query 均匀，每种布局 × 每个 nprobe                        6.2.1 图 6、6.3.1 时间分解、6.3.3 剪枝率
 #   skew      query 不均匀，每种布局 × 每个 SKEWS，nprobe 用 NP1        6.2.2
 #             （用作者的 --HardInBalance：直接指定搜哪些簇，所以 recall 没有意义，只看 QPS）
-#   ablation  关掉剪枝 / 关掉异步发送 / 两个都关，布局用 LAYOUT1         6.3.2
-#   build     重新建一次索引（Harmony 和 Faiss），记下时间                6.4.1（默认不跑）
+#   ablation  关掉剪枝 / 关掉异步发送 / 两个都关，布局用 LAYOUT1         6.3.2（只跑 baseline）
+#   build     重新建一次索引（Harmony 和 Faiss），记下时间                6.4.1（默认不跑，只跑 baseline）
 #
 # 可以用环境变量改的设置：
 #   HOSTS     worker 机器，例如 "vdb2 vdb3 vdb4 vdb5"；不填 = 全部在本机跑
@@ -22,7 +22,13 @@
 #   SKEWS     不均匀程度，默认 "0.0 0.4 0.8"（0.0 = 两半负载一样，1.0 = 全部给前一半）
 #   NP1       skew 和 ablation 用的 nprobe，默认 32
 #   REPS      每个实验重复几次，默认 3
-#   VARIANT   方法，默认 baseline；EXTRA 再加别的参数
+#   VARIANT   方法，默认 baseline，可以写几个，会轮流跑：
+#               baseline             作者原来的 Harmony
+#               adsampling           加上 ADSampling
+#               dade-stripe          加上 DADE，按 stripe 存放
+#               dade-stripe-compact  同上，并且只传没被剪掉的向量
+#             后两个要先运行 scripts/dade/pca.py 和 getEpsilon.py，并且不能用每个 team 只有 1 个 worker 的布局（会跳过）
+#   EXTRA     再加别的参数，每个方法都会加
 #   NOSAVE    1 = 不把索引存到硬盘（每次都重新训练，很慢）
 #   PRESUME   按几个 query 给 worker 留内存；默认 = 真实的 query 数，0 = 作者原来的 10000
 #   OUT       结果文件夹；填以前的文件夹就会接着跑，已经有结果的不再跑
@@ -48,13 +54,21 @@ REPS=${REPS:-3}; VARIANT=${VARIANT:-baseline}; EXTRA=${EXTRA:-}; NOSAVE=${NOSAVE
 
 # ---------- Step 1：检查，有问题就不开始 ----------
 [ -x "$BIN" ] || { echo "没有 $BIN，请先编译"; exit 1; }
-"$BIN" --help 2>&1 | grep -q -- "--$VARIANT " || { echo "query 没有 --$VARIANT 这个参数"; exit 1; }
+# flags 方法 → query 的参数
+flags () { case $1 in dade-stripe-compact) echo "--dade-stripe --stripe_compact" ;; *) echo "--$1" ;; esac; }
+for v in $VARIANT; do
+  f=$(flags "$v")
+  "$BIN" --help 2>&1 | grep -q -- "${f%% *} " || { echo "query 没有 ${f%% *} 这个参数"; exit 1; }
+done
 for s in $SECTIONS; do case $s in faiss|even|skew|ablation|build) ;; *) echo "没有这个实验：$s"; exit 1 ;; esac; done
 for l in $LAYOUTS $LAYOUT1; do
   [[ $l =~ ^[0-9]+x[0-9]+$ ]] && [ $(( ${l%x*} * ${l#*x} )) = $WORKERS ] || { echo "布局 $l 不是 $WORKERS 个 worker"; exit 1; }
 done
 declare -A NQ
 for ds in $DATASETS; do
+  [[ $VARIANT == *dade* ]] && for f in P.fvecs LMD.fvecs E; do
+    [ -e "$DATA/$ds/dade/$f" ] || { echo "没有 $DATA/$ds/dade/$f，请先运行 scripts/dade/pca.py 和 getEpsilon.py"; exit 1; }
+  done
   for f in base query; do [ -f "$DATA/$ds/origin/${ds}_$f.fvecs" ] || { echo "没有 $DATA/$ds/origin/${ds}_$f.fvecs"; exit 1; }; done
   q=$DATA/$ds/origin/${ds}_query.fvecs
   d=$(od -An -t d4 -N4 "$q" | tr -d ' ')
@@ -66,9 +80,9 @@ for ds in $DATASETS; do
 done
 
 # ---------- Step 2：准备结果文件夹，记下设置和环境 ----------
-OUT=${OUT:-$HOME/expirementresult/$(date +%Y%m%d%H%M%S)-$VARIANT}
+OUT=${OUT:-$HOME/expirementresult/$(date +%Y%m%d%H%M%S)-$(echo $VARIANT | tr ' ' '+')}
 mkdir -p "$OUT/logs" && OUT=$(readlink -f "$OUT") || exit 1
-echo "$(date '+%F %T') datasets=[$DATASETS] sections=[$SECTIONS] k=$K nprobes=[$NPS] layouts=[$LAYOUTS] layout1=$LAYOUT1 np1=$NP1 skews=[$SKEWS] reps=$REPS variant=$VARIANT extra=[$EXTRA] nosave=$NOSAVE presume=${PRESUME:-nq} workers=$WORKERS hosts=[$HOSTS] data=$DATA" >> "$OUT/config.txt"
+echo "$(date '+%F %T') datasets=[$DATASETS] sections=[$SECTIONS] k=$K nprobes=[$NPS] layouts=[$LAYOUTS] layout1=$LAYOUT1 np1=$NP1 skews=[$SKEWS] reps=$REPS variant=[$VARIANT] extra=[$EXTRA] nosave=$NOSAVE presume=${PRESUME:-nq} workers=$WORKERS hosts=[$HOSTS] data=$DATA" >> "$OUT/config.txt"
 {
   echo "== $(date '+%F %T')"
   echo "commit: $(git -C "$REPO" log -1 --format='%h %s' 2> /dev/null || echo 不是git仓库) $(git -C "$REPO" status --short 2> /dev/null | grep -q . && echo '(有未提交的改动)')"
@@ -114,13 +128,15 @@ faiss () {
     mpirun -n 1 --bind-to none "$BIN" --benchmarks_path "$DATA" --dataset "$ds" --k "$K" --nprobes $nps \
     --run_faiss --verbose --csv "$OUT/log_faiss.csv" "$@"
 }
-# harmony 数据集 实验名 布局 nprobe 第几次 [更多参数]
+# harmony 方法 数据集 实验名 布局 nprobe 第几次 [更多参数]
 # 布局 TxS：T 个 team，每个 team S 个 worker；group 数 = T，block 数 = S，这样每个 worker 每一步都有 block 可算
 harmony () {
-  local ds=$1 name=$2 lay=$3 np=$4 rep=$5; shift 5
+  local v=$1 ds=$2 name=$3 lay=$4 np=$5 rep=$6; shift 6
+  [[ $v == dade* && ${lay#*x} = 1 ]] && return  # 每个 team 只有 1 个 worker，没有 stripe 可分
+  [ "$v" = baseline ] || name=$name@$v          # 日志名里写上方法，不同方法可以放在同一个结果文件夹
   local pn=${PRESUME:-${NQ[$ds]}}
   launch "$OUT/logs/$ds/${name}_${lay}_np${np}_k${K}_r$rep.log" HSTATS 1 \
-    $MPI "$BIN" --benchmarks_path "$DATA" --dataset "$ds" --k "$K" --nprobes "$np" --$VARIANT \
+    $MPI "$BIN" --benchmarks_path "$DATA" --dataset "$ds" --k "$K" --nprobes "$np" $(flags "$v") \
     --team "${lay%x*}" --group "${lay%x*}" --block "${lay#*x}" --presume_nq "$pn" \
     --csv "$OUT/log.csv" --measurements_dir "$OUT/measurements" --result_diag "$@" $EXTRA
 }
@@ -133,17 +149,19 @@ for ds in $DATASETS; do
         faiss)
           faiss "$ds" faiss 0 "$rep" "$NPS" --cache $SAVE ;;
         even)
-          for np in $NPS; do for l in $LAYOUTS; do harmony "$ds" even "$l" "$np" "$rep" --cache $SAVE; done; done ;;
+          for np in $NPS; do for l in $LAYOUTS; do for v in $VARIANT; do
+            harmony "$v" "$ds" even "$l" "$np" "$rep" --cache $SAVE
+          done; done; done ;;
         skew)
-          for w in $SKEWS; do for l in $LAYOUTS; do
-            harmony "$ds" "skew$w" "$l" "$NP1" "$rep" --cache $SAVE --HardInBalance --HardInBalanceTeam 2 --HardInBalanceTeamRatio "$w"
-          done; done ;;
+          for w in $SKEWS; do for l in $LAYOUTS; do for v in $VARIANT; do
+            harmony "$v" "$ds" "skew$w" "$l" "$NP1" "$rep" --cache $SAVE --HardInBalance --HardInBalanceTeam 2 --HardInBalanceTeamRatio "$w"
+          done; done; done ;;
         ablation)
-          harmony "$ds" noprune "$LAYOUT1" "$NP1" "$rep" --cache $SAVE --disablePruning
-          harmony "$ds" blocksend "$LAYOUT1" "$NP1" "$rep" --cache $SAVE --blockSend
-          harmony "$ds" noopt "$LAYOUT1" "$NP1" "$rep" --cache $SAVE --disablePruning --blockSend ;;
+          harmony baseline "$ds" noprune "$LAYOUT1" "$NP1" "$rep" --cache $SAVE --disablePruning
+          harmony baseline "$ds" blocksend "$LAYOUT1" "$NP1" "$rep" --cache $SAVE --blockSend
+          harmony baseline "$ds" noopt "$LAYOUT1" "$NP1" "$rep" --cache $SAVE --disablePruning --blockSend ;;
         build)
-          harmony "$ds" build "$LAYOUT1" "$NP1" "$rep" --no_save_index --verbose
+          harmony baseline "$ds" build "$LAYOUT1" "$NP1" "$rep" --no_save_index --verbose
           # Faiss 看到已有的索引就会直接加载，所以给它一个没有索引的目录
           mkdir -p "$OUT/build_data/$ds/result"
           ln -sfn "$DATA/$ds/origin" "$OUT/build_data/$ds/origin"

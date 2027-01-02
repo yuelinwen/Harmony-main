@@ -12,6 +12,7 @@
 
 #include "IVF.h"
 #include "IVFScan.hpp"
+#include "adsampling.h"
 #include "heap.hpp"
 
 #define SUB_LIST_SIZE 8ul
@@ -263,7 +264,7 @@ void Index::preSearch(size_t nb, size_t workerCount, size_t blockCount, size_t w
 
     } else if (param->mode == SearchMode::DIVIDE_GROUP) {
         groupSearchOrder = SearchOrder(param->teamCount, param->groupCount, true);
-        blockSearchOrder = SearchOrder(param->teamSize, blockCount, true);
+        blockSearchOrder = makeBlockOrder(param->teamSize, blockCount);  // 没有 stripe 时和作者的一样
         // groupSearchOrder.print();
         // blockSearchOrder.print();
 
@@ -282,7 +283,7 @@ void Index::preSearch(size_t nb, size_t workerCount, size_t blockCount, size_t w
             ivfCounts[teamId] = ivfCount;
 
             GroupWorker::InitInfo info =
-                GroupWorker::InitInfo(d, d / param->teamSize, workerCount, nlist, blockCount, nprobe, nb,
+                GroupWorker::InitInfo(d, d / param->teamSize, workerCount, nlist, blockSearchOrder.blockCount, nprobe, nb,
                                       presumeTotalQueryCompareSize / param->groupCount / blockCount, param->groupCount,
                                       param->teamCount, param->teamSize, beginIVF, ivfCount, teamId, rankInSideTeam);
             MPI_Send(&info, sizeof(info), MPI_BYTE, rank, 0, MPI_COMM_WORLD);
@@ -332,6 +333,16 @@ void Index::preSearch(size_t nb, size_t workerCount, size_t blockCount, size_t w
 
     uniWatch = MyStopWatch(true, "masterUniWatch", CRAN);
     uniWatch.print("master cross barrier");
+}
+
+void Index::rotate(const std::vector<float>& P) {
+    for (size_t listId = 0; listId < nlist; listId++) {
+        IVF& list = lists[listId];
+        if (list.get_list_size() > 0) {
+            ads::rotateRows(list.candidate_codes.get(), list.get_list_size(), d, P);
+        }
+    }
+    ads::rotateRows(centroid_codes.get(), nlist, d, P);
 }
 
 void Index::postSearch() {
@@ -1148,23 +1159,43 @@ void Index::search_group_master(size_t n, const float* queries, size_t k, float*
 #pragma omp parallel for
     for (size_t teamId = 1; teamId <= param->teamCount; teamId++) {
         MyStopWatch recvWatch(true, "Master Recv Watch", CRAN);
+        // --dade-stripe：一个 query 的向量分在几个 stripe 里，每个 stripe 各有一个 top-k。
+        // 第 1 个 stripe 的直接收进 distances 和 labels（和原来一样，里面已经有前一个 team 的结果），
+        // 其他 stripe 的先收到 stripeDis、stripeIds，再合并。没有 stripe 时这两个数组是空的
+        const size_t allBlocks = blockSearchOrder.blockCount;
+        std::vector<float> stripeDis((allBlocks - blockCount) * blockSize * k);
+        std::vector<idx_t> stripeIds((allBlocks - blockCount) * blockSize * k);
         for (size_t groupOrder = 0; groupOrder < param->groupCount; groupOrder++) {
             size_t groupId = groupSearchOrder.workerSearchOrder[teamId][groupOrder];
             // cout << "teamid" << teamId << "groupId" << groupId << endl;
 #pragma omp parallel for
-            for (size_t blockId = 0; blockId < blockCount; blockId++) {
+            for (size_t blockId = 0; blockId < allBlocks; blockId++) {
                 size_t senderRank =
                     blockSearchOrder
                         .searchedWorkerOrder[blockId][blockSearchOrder.searchedWorkerOrder[blockId].size() - 1] +
                     (teamId - 1) * param->teamSize;
                 size_t q = groupId * groupSize + blockId * blockSize;
-                int tag = GroupWorker::getTag(groupId, blockId, blockCount);
+                int tag = GroupWorker::getTag(groupId, blockId, allBlocks);
+                if (blockId >= blockCount) {  // 第 2 个以后的 stripe
+                    size_t at = (blockId - blockCount) * blockSize * k;
+                    MPI_Recv(stripeDis.data() + at, blockSize * k, MPI_FLOAT, senderRank, tag, MPI_COMM_WORLD,
+                             MPI_STATUS_IGNORE);
+                    MPI_Recv(stripeIds.data() + at, blockSize * k, MPI_INT64_T, senderRank, tag, MPI_COMM_WORLD,
+                             MPI_STATUS_IGNORE);
+                    continue;
+                }
                 // cout << format("blockId {} sender {} group {} team {} q {} tag {}", blockId, senderRank, groupId,
                 // teamId, q, tag) << endl;
                 MPI_Recv(distances + q * k, blockSize * k, MPI_FLOAT, senderRank, tag, MPI_COMM_WORLD,
                          MPI_STATUS_IGNORE);
                 MPI_Recv(labels + q * k, blockSize * k, MPI_INT64_T, senderRank, tag, MPI_COMM_WORLD,
                          MPI_STATUS_IGNORE);
+            }
+
+            for (size_t s = 0; s < stripeDis.size(); s++) {  // 合并：比现在第 k 近的更近，就换进去
+                size_t q = groupId * groupSize + (s / k) % groupSize;
+                if (stripeDis[s] < distances[q * k])
+                    heap_replace_top<METRIC_L2>(k, distances + q * k, labels + q * k, stripeDis[s], stripeIds[s]);
             }
 
             recvWatch.print(format("Received all blocks for team {} group {}", teamId, groupId));

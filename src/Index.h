@@ -89,6 +89,8 @@ class Index {
    
     void preSearch(size_t nb, size_t workerCount, size_t blockCount, size_t warmUpSearchList, size_t warmUpSearchListSize, Param* param, std::string path);
     void postSearch();
+    // ADSampling 和 DADE：把所有底库向量和簇中心乘同一个正交矩阵 P。距离不变，只改内存，不改硬盘上的索引
+    void rotate(const std::vector<float>& P);
     // Declare other search-related methods
     std::unique_ptr<IVFScanBase> get_scanner(MetricType metric, OptLevel opt_level, size_t k, EdgeDevice edge_device_enabled = EdgeDevice::EDGEDEVIVE_DISABLED);
 

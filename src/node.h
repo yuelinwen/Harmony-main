@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "IVF.h"
+#include "adsampling.h"
 #include "cassert"
 #include "utils.h"
 #include "heap.hpp"
@@ -568,8 +569,31 @@ public:
     void search(bool cut, bool minorCut);
     
 
+    // ---- ADSampling 和 DADE：算到一半就判断要不要剪（adsampling.h、dade_plug.h） ----
+    bool adsOn = false;                            // 有没有打开
+    std::vector<std::vector<ads::Test>> adsTests;  // 每个 block 的判断点
+    // 在 init 和 fillChainPos 之后调用
+    void setTests(std::vector<std::vector<ads::Test>> tests) {
+        adsOn = true;
+        adsTests = std::move(tests);
+    }
+
+    // ---- --dade-stripe（order.h）。没打开时，下面的函数和原来的 Harmony 一样 ----
+    std::vector<size_t> stripeChunk;               // 每个 stripe，这个 worker 存的是第几段维度
+    std::vector<std::vector<idx_t>> stripePreSum;  // 每个 stripe 自己的 queryCompareSizePreSum
+    // query 分成几个 block。stripe 时 info.blockCount 是 stripe 数 × block 数，所以要除回来
+    size_t queryBlocks() const { return dadeStripe ? info.blockCount / info.teamSize : info.blockCount; }
+    // blockId 对应的"前 q 个 query 一共要比较几个向量"。stripe 时只算这个 stripe 里的向量
+    const idx_t* blockPreSum(size_t blockId) const {
+        return dadeStripe ? stripePreSum[blockId / queryBlocks()].data() : queryCompareSizePreSum.get();
+    }
+    std::vector<MPI_Request> heapRequests;  // stripe 时发给 master 的 top-k，searchGroup 最后一起等
+    // 按 stripe 存好每个簇的向量，init 里调用
+    void placeStripes(const vector<std::unique_ptr<size_t[]>>& ids, const vector<std::unique_ptr<float[]>>& codes);
+
     idx_t getBlockQueryCompareSize(size_t groupId, size_t blockId) {
         size_t queryStart = getQueryOffset(groupId, blockId);
+        const idx_t* queryCompareSizePreSum = blockPreSum(blockId);
         idx_t totalQueryCompareSize = queryCompareSizePreSum[queryStart + blockSize] - queryCompareSizePreSum[queryStart];
         // if((double)queryCompareSizePreSum[queryStart + blockSize] - queryCompareSizePreSum[queryStart] > INT_MAX) {
         //     cerr << RED << "increase block size" << RESET << endl;
@@ -578,7 +602,7 @@ public:
         return totalQueryCompareSize;
     }
     idx_t getQueryOffset(size_t groupId, size_t blockId) {
-        return groupId * groupSize + blockId * blockSize;
+        return groupId * groupSize + (blockId % queryBlocks()) * blockSize;
     }
 
     void postSearch() {
@@ -622,6 +646,13 @@ public:
 private:
     void searchGroup(idx_t groupId);
     void searchBlock(size_t blockId, size_t groupId);
+    // ---- --stripe_compact：代替上面两个函数，只传没被剪掉的向量（node.cpp） ----
+    void searchGroupCompact(idx_t groupId);
+    void searchBlockCompact(size_t blockId, size_t groupId, const uint32_t* in, size_t inWords);
+    vector<vector<idx_t>> compactOffset;    // 每个 block：每个 query 的向量从第几个位置开始
+    vector<vector<uint32_t>> compactOut;    // 每个 block：要传给下一个 worker 的消息
+    vector<uint32_t> keptPos, keptCount;    // 正在算的 block：没被剪掉的向量的位置，每个 query 剩几个
+    vector<float> keptRun;                  // 正在算的 block：没被剪掉的向量的距离之和
     void reset() {
         // for (size_t i = 0; i < info.blockCount; i++) {
         //     init_result(METRIC_L2, blockSize * k, distanceHeap[i].get(), idHeap[i].get());
