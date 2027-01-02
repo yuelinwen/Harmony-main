@@ -1,5 +1,5 @@
 #pragma once
-// ADSampling（Gao 和 Long，SIGMOD 2023）：只算一部分维度，就判断一个向量是不是太远。
+// 新: 整个文件都是新加的。ADSampling（Gao 和 Long，SIGMOD 2023）：只算一部分维度，就判断一个向量是不是太远。
 // 用 --adsampling 打开。作者的 Harmony 没有这部分。
 //
 // 原来的 Harmony：每个 worker 把自己那段维度全部算完，才和阈值 r 比一次。

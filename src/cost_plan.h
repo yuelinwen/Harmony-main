@@ -1,5 +1,5 @@
 #pragma once
-// cost model：搜索前估算每种布局要多少时间，选最快的（论文 4.2.1 节）。作者的代码没有实现这部分。
+// 新: 整个文件都是新加的。cost model：搜索前估算每种布局要多少时间，选最快的（论文 4.2.1 节）。作者的代码没有实现这部分。
 //
 // 布局 A x B = A 个 team，每个 team B 个 worker。例如 8 个 worker 有 1x8、2x4、4x2、8x1 四种。
 //   --cost-model   搜索用估算最快的布局，不用再写 --team / --group / --block

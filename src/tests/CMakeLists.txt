@@ -1,3 +1,6 @@
+# tests 目录的编译设置。目前没有启用（src/CMakeLists.txt 里的 add_subdirectory(tests) 已注释掉）。
+# 这些测试还在用前作的名字 tribase，要先改成 harmony 才能编译。
+# 每两行编一个测试程序：第一行是程序和它的源文件，第二行是它需要的库
 add_executable(test test.cpp)
 target_link_libraries(test ${GTEST_LIBRARIES} ${GTEST_MAIN_LIBRARIES} pthread)
 

@@ -1,4 +1,4 @@
-# --dade-stripe 的准备工作，第 2 步：算误差表 epsilon。要先跑 pca.py。
+# 新: 整个文件都是新加的。--dade-stripe 的准备工作，第 2 步：算误差表 epsilon。要先跑 pca.py。
 # 做法：随机取 10 万对底库向量，看只算前 d 维时估计的距离比真实距离大多少。
 # 用法：python3 getEpsilon.py 数据总目录 数据集 [数据集 ...]
 #   写 <总目录>/<数据集>/dade/E/<ps>.fvecs，每个 ps 一个文件，--dade_ps 选用哪一个（默认 0.10）

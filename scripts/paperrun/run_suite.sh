@@ -1,5 +1,5 @@
 #!/bin/bash
-# run_suite.sh：跑 Harmony 论文第 6 章的实验。在 master 机器上运行，一次只跑一个实验。
+# 新: 整个文件都是新加的。run_suite.sh：跑 Harmony 论文第 6 章的实验。在 master 机器上运行，一次只跑一个实验。
 #
 # 用法：bash scripts/paperrun/run_suite.sh 数据集 [数据集 ...]
 #   先编译好 release/bin/query。数据放在 $DATA/<数据集>/origin/<数据集>_base.fvecs 和 _query.fvecs

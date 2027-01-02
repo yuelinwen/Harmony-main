@@ -1,4 +1,4 @@
-// measure.h：测量代码（作者原来没有）。把一次运行的测量结果写进 CSV，用的是 Harmony 自己的 CsvWriter。
+// 新: 整个文件都是新加的。measure.h：测量代码（作者原来没有）。把一次运行的测量结果写进 CSV，用的是 Harmony 自己的 CsvWriter。
 //
 // 每次运行会在 dir 里追加 6 个文件，用 run_id 对应：
 //   runs.csv                 每次运行一行：QPS、召回率、计算量、传输量、内存

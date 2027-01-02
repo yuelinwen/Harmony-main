@@ -1,4 +1,4 @@
-// runstats.h：测量代码（作者原来没有）。收集每个 worker 的计数，并打印一次运行的汇总。
+// 新: 整个文件都是新加的。runstats.h：测量代码（作者原来没有）。收集每个 worker 的计数，并打印一次运行的汇总。
 //
 // 作者的 GroupWorker 本来就统计了等待时间、计算时间和剪枝数量，但打印开关是关的（utils.h 的 printSwitch）。
 // 这里不打开那个开关，而是让每个 worker 在搜索结束后把数字发给 master，由 master 统一输出：

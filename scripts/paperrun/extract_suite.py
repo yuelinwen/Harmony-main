@@ -1,4 +1,4 @@
-"""把 run_suite.sh 的日志汇总成一张表。
+"""新: 整个文件都是新加的。把 run_suite.sh 的日志汇总成一张表。
 
 用法：python3 extract_suite.py 结果文件夹
 输出：结果文件夹/summary.csv，每个实验一行。重复几次时，时间类的数字取中位数，并写出 QPS 的最小和最大值。

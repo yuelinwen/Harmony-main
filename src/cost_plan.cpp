@@ -1,4 +1,4 @@
-// cost model 的计算部分，说明见 cost_plan.h。次序：
+// 新: 整个文件都是新加的。cost model 的计算部分，说明见 cost_plan.h。次序：
 //   measureMachines   测机器的速度（每个进程都参加）
 //   playSchedule      按真实的次序把搜索演一遍，得到总时间
 //   Index::costPlan   Step 1-6：对每种布局估算时间，选最快的

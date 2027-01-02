@@ -1,5 +1,5 @@
 #pragma once
-// DADE（Deng 等人，VLDB 2025）接到 Harmony 上，用 --dade-stripe 打开。作者的 Harmony 没有这部分。
+// 新: 整个文件都是新加的。DADE（Deng 等人，VLDB 2025）接到 Harmony 上，用 --dade-stripe 打开。作者的 Harmony 没有这部分。
 //
 // DADE 和 ADSampling 的步骤一样（见 adsampling.h），只有两处不同：
 //   1. 旋转矩阵：用 PCA，不是随机矩阵。旋转后最前面的维度最重要，算几维就能看出远近

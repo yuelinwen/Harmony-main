@@ -1,4 +1,4 @@
-// load-aware 的计算部分，说明见 load_aware.h
+// 新: 整个文件都是新加的。load-aware 的计算部分，说明见 load_aware.h
 #include "load_aware.h"
 
 #include <algorithm>

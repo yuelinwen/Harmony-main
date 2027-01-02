@@ -1,4 +1,4 @@
-# --dade-stripe 的准备工作，第 1 步：对底库向量做 PCA。每个数据集只要跑一次，再跑 getEpsilon.py。
+# 新: 整个文件都是新加的。--dade-stripe 的准备工作，第 1 步：对底库向量做 PCA。每个数据集只要跑一次，再跑 getEpsilon.py。
 # 用法：python3 pca.py 数据总目录 数据集 [数据集 ...]
 #   读 <总目录>/<数据集>/origin/<数据集>_base.fvecs
 #   写 <总目录>/<数据集>/dade/P.fvecs（旋转矩阵）和 LMD.fvecs（特征值 = 每一维的重要程度，大致从大到小）

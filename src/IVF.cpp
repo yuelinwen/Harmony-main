@@ -1,13 +1,19 @@
+// ============================================================================
+// IVF.cpp：IVF（一个簇）的实现：分配空间、写进文件、从文件读出。
+// ============================================================================
 #include "IVF.h"
 #include <iostream>
 
 namespace harmony {
+// 构造函数：直接调用 reset 分配空间
 IVF::IVF(size_t listSize, size_t d, size_t subK, OptLevel optLevel) {
     reset(listSize, d, subK, optLevel);
 }
 
+// 析构函数：什么都不用做
 IVF::~IVF() {}
 
+// 移动构造：把 other 的数据搬过来。注意：这里没有搬维度 d
 IVF::IVF(IVF&& other) noexcept {
     list_size = other.list_size;
     sub_k = other.sub_k;
@@ -25,8 +31,9 @@ IVF::IVF(IVF&& other) noexcept {
     sub_farest_IP_dis = std::move(other.sub_farest_IP_dis);
 }
 
+// 移动赋值：把 other 的数据搬过来。注意：这里也没有搬维度 d
 IVF& IVF::operator=(IVF&& other) noexcept {
-    if (this != &other) {
+    if (this != &other) {  // 不是自己搬给自己才做
         list_size = other.list_size;
         sub_k = other.sub_k;
         opt_level = other.opt_level;
@@ -45,26 +52,31 @@ IVF& IVF::operator=(IVF&& other) noexcept {
     return *this;
 }
 
+// 重新设置大小，并分配空间。参数见 IVF.h
 void IVF::reset(size_t listSize, size_t d, size_t subK, OptLevel optLevel) {
     this->list_size = listSize;
     this->d = d;
     this->sub_k = subK;
     this->opt_level = optLevel;
-    if(listSize == 0) {
+    if(listSize == 0) {  // 空的簇不用分配空间
         return;
     }
+    // 一定要有的：编号、向量数据、长度的平方
     candidate_id = std::make_unique<size_t[]>(listSize);
     candidate_codes = std::make_unique<float[]>(listSize * d);
     candidate_norms = std::make_unique<float[]>(listSize);  // L2
 
+    // Tribase 的三角剪枝、内积邻居剪枝才需要
     if ((optLevel & OptLevel::OPT_TRIANGLE) || (optLevel & OptLevel::OPT_SUBNN_IP)) {
         candidate2centroid = std::make_unique<float[]>(listSize);
         sqrt_candidate2centroid = std::make_unique<float[]>(listSize);
     }
+    // Tribase 的 L2 邻居剪枝才需要
     if (optLevel & OptLevel::OPT_SUBNN_L2) {
         sub_nearest_L2_id = std::make_unique<idx_t[]>(listSize * subK);
         sub_nearest_L2_dis = std::make_unique<float[]>(listSize * subK);
     }
+    // Tribase 的内积邻居剪枝才需要
     if (optLevel & OptLevel::OPT_SUBNN_IP) {
         sub_nearest_IP_id = std::make_unique<idx_t[]>(listSize * subK);
         sub_nearest_IP_dis = std::make_unique<float[]>(listSize * subK);
@@ -73,15 +85,19 @@ void IVF::reset(size_t listSize, size_t d, size_t subK, OptLevel optLevel) {
     }
 }
 
+// 写进文件。os：输出的文件。写的顺序必须和 load_IVF 读的顺序一样
 void IVF::save_IVF(std::ostream& os) const {
+    // Step 1：写基本信息
     os.write(reinterpret_cast<const char*>(&list_size), sizeof(size_t));
     os.write(reinterpret_cast<const char*>(&d), sizeof(size_t));
     os.write(reinterpret_cast<const char*>(&sub_k), sizeof(size_t));
     os.write(reinterpret_cast<const char*>(&opt_level), sizeof(OptLevel));
+    // Step 2：写编号、向量数据、长度的平方
     os.write(reinterpret_cast<const char*>(candidate_id.get()), list_size * sizeof(size_t));
     os.write(reinterpret_cast<const char*>(candidate_codes.get()), list_size * d * sizeof(float));
     os.write(reinterpret_cast<const char*>(candidate_norms.get()), list_size * sizeof(float));
 
+    // Step 3：写 Tribase 剪枝用的数据（有才写）
     if ((opt_level & OptLevel::OPT_TRIANGLE) || (opt_level & OptLevel::OPT_SUBNN_IP)) {
         os.write(reinterpret_cast<const char*>(candidate2centroid.get()), list_size * sizeof(float));
         os.write(reinterpret_cast<const char*>(sqrt_candidate2centroid.get()), list_size * sizeof(float));
@@ -98,17 +114,21 @@ void IVF::save_IVF(std::ostream& os) const {
     }
 }
 
+// 从文件读出。is：输入的文件
 void IVF::load_IVF(std::istream& is) {
+    // Step 1：读基本信息
     is.read(reinterpret_cast<char*>(&list_size), sizeof(size_t));
     is.read(reinterpret_cast<char*>(&d), sizeof(size_t));
     is.read(reinterpret_cast<char*>(&sub_k), sizeof(size_t));
     is.read(reinterpret_cast<char*>(&opt_level), sizeof(OptLevel));
+    // Step 2：分配空间，读编号、向量数据、长度的平方
     candidate_id = std::make_unique<size_t[]>(list_size);
     candidate_codes = std::make_unique<float[]>(list_size * d);
     candidate_norms = std::make_unique<float[]>(list_size);
     is.read(reinterpret_cast<char*>(candidate_id.get()), list_size * sizeof(size_t));
     is.read(reinterpret_cast<char*>(candidate_codes.get()), list_size * d * sizeof(float));
     is.read(reinterpret_cast<char*>(candidate_norms.get()), list_size * sizeof(float));
+    // Step 3：读 Tribase 剪枝用的数据（有才读）
     if ((opt_level & OptLevel::OPT_TRIANGLE) || (opt_level & OptLevel::OPT_SUBNN_IP)) {
         candidate2centroid = std::make_unique<float[]>(list_size);
         sqrt_candidate2centroid = std::make_unique<float[]>(list_size);
