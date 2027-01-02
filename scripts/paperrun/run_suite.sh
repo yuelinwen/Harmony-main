@@ -15,6 +15,8 @@
 # 可以用环境变量改的设置：
 #   HOSTS     worker 机器，例如 "vdb2 vdb3 vdb4 vdb5"；不填 = 全部在本机跑
 #   WORKERS   本机跑时有几个 worker，默认 4（填了 HOSTS 就是机器数）
+#   OMP_NUM_THREADS  每个 worker 几个线程。全部在本机跑时一定要设成 核数 ÷ (worker 数 + 1) 左右，
+#             不设的话每个 worker 都会用上全部的核，互相抢，会慢好几倍。每台机器一个 worker 时不用设
 #   DATA      数据的总目录，默认 ~/Dataset
 #   K         top-k 的 k，默认 10
 #   NPS       nprobe 列表，默认 "16 32 64 128"
@@ -28,6 +30,13 @@
 #               dade-stripe          加上 DADE，按 stripe 存放
 #               dade-stripe-compact  同上，并且只传没被剪掉的向量
 #             后两个要先运行 scripts/dade/pca.py 和 getEpsilon.py，并且不能用每个 team 只有 1 个 worker 的布局（会跳过）
+#             每个方法后面还可以加：
+#               +load-aware          按工作量把簇分给 team
+#               +route               query 先去存着它最近的簇的 team（要和 +load-aware 一起用）
+#               +cost-model          自动选布局。这时不看 LAYOUTS，每个 nprobe 跑一次，结果里的布局写成 auto:选中的布局
+#             例如 VARIANT="baseline dade-stripe-compact dade-stripe-compact+cost-model+load-aware+route"
+#             load-aware 默认用随机底库向量估计工作量；要用过去的 query，就写 EXTRA="--load_history 文件"
+#             （EXTRA 每个方法都会加，所以这时 VARIANT 里只能有 +load-aware 的方法）
 #   EXTRA     再加别的参数，每个方法都会加
 #   NOSAVE    1 = 不把索引存到硬盘（每次都重新训练，很慢）
 #   PRESUME   按几个 query 给 worker 留内存；默认 = 真实的 query 数，0 = 作者原来的 10000
@@ -54,11 +63,17 @@ REPS=${REPS:-3}; VARIANT=${VARIANT:-baseline}; EXTRA=${EXTRA:-}; NOSAVE=${NOSAVE
 
 # ---------- Step 1：检查，有问题就不开始 ----------
 [ -x "$BIN" ] || { echo "没有 $BIN，请先编译"; exit 1; }
-# flags 方法 → query 的参数
-flags () { case $1 in dade-stripe-compact) echo "--dade-stripe --stripe_compact" ;; *) echo "--$1" ;; esac; }
+# flags 方法 → query 的参数，例如 baseline+load-aware+route → --baseline --load-aware --load_route
+flags () {
+  local p
+  for p in ${1//+/ }; do
+    case $p in dade-stripe-compact) echo --dade-stripe --stripe_compact ;; route) echo --load_route ;; *) echo "--$p" ;; esac
+  done | paste -sd' '
+}
+HELP=$("$BIN" --help 2>&1)
 for v in $VARIANT; do
-  f=$(flags "$v")
-  "$BIN" --help 2>&1 | grep -q -- "${f%% *} " || { echo "query 没有 ${f%% *} 这个参数"; exit 1; }
+  for f in $(flags "$v"); do grep -q -- "$f " <<< "$HELP" || { echo "query 没有 $f 这个参数"; exit 1; }; done
+  [[ $v == *+route* && $v != *+load-aware* ]] && { echo "$v：+route 要和 +load-aware 一起用"; exit 1; }
 done
 for s in $SECTIONS; do case $s in faiss|even|skew|ablation|build) ;; *) echo "没有这个实验：$s"; exit 1 ;; esac; done
 for l in $LAYOUTS $LAYOUT1; do
@@ -80,7 +95,7 @@ for ds in $DATASETS; do
 done
 
 # ---------- Step 2：准备结果文件夹，记下设置和环境 ----------
-OUT=${OUT:-$HOME/expirementresult/$(date +%Y%m%d%H%M%S)-$(echo $VARIANT | tr ' ' '+')}
+OUT=${OUT:-$HOME/expirementresult/$(date +%Y%m%d%H%M%S)-$(echo $VARIANT | tr ' ' ',' | cut -c1-80)}
 mkdir -p "$OUT/logs" && OUT=$(readlink -f "$OUT") || exit 1
 echo "$(date '+%F %T') datasets=[$DATASETS] sections=[$SECTIONS] k=$K nprobes=[$NPS] layouts=[$LAYOUTS] layout1=$LAYOUT1 np1=$NP1 skews=[$SKEWS] reps=$REPS variant=[$VARIANT] extra=[$EXTRA] nosave=$NOSAVE presume=${PRESUME:-nq} workers=$WORKERS hosts=[$HOSTS] data=$DATA" >> "$OUT/config.txt"
 {
@@ -129,15 +144,23 @@ faiss () {
     --run_faiss --verbose --csv "$OUT/log_faiss.csv" "$@"
 }
 # harmony 方法 数据集 实验名 布局 nprobe 第几次 [更多参数]
-# 布局 TxS：T 个 team，每个 team S 个 worker；group 数 = T，block 数 = S，这样每个 worker 每一步都有 block 可算
+# 布局 TxS：T 个 team，每个 team S 个 worker；group 数 = T，block 数 = S，这样每个 worker 每一步都有 block 可算。
+# 布局写 auto 时由 --cost-model 来选
 harmony () {
   local v=$1 ds=$2 name=$3 lay=$4 np=$5 rep=$6; shift 6
-  [[ $v == dade* && ${lay#*x} = 1 ]] && return  # 每个 team 只有 1 个 worker，没有 stripe 可分
-  [ "$v" = baseline ] || name=$name@$v          # 日志名里写上方法，不同方法可以放在同一个结果文件夹
-  local pn=${PRESUME:-${NQ[$ds]}}
+  local nq=${NQ[$ds]} T=${lay%x*} S=${lay#*x}
+  [[ $v == *+cost-model* && $lay != auto ]] && return  # 它自己选布局，只跑 auto 那一次
+  [[ $v != *+cost-model* && $lay = auto ]] && return
+  [[ $v == dade* && $S = 1 ]] && return                # 每个 team 只有 1 个 worker，没有 stripe 可分
+  [ "$v" = baseline ] || name=$name@$v                 # 日志名里写上方法，不同方法可以放在同一个结果文件夹
+  local layout="--team $T --group $T --block $S" need=$nq
+  [ "$lay" = auto ] && layout=""
+  # stripe 时每个 stripe 都要留一份 top-k，所以 team 里 worker 多、k 大时要多留一些（worker 按 k=100 留内存）
+  [[ $v == dade* && $lay != auto ]] && need=$(( (S * (nq / T) * K + 99) / 100 ))
+  local pn=${PRESUME:-$(( need > nq ? need : nq ))}
   launch "$OUT/logs/$ds/${name}_${lay}_np${np}_k${K}_r$rep.log" HSTATS 1 \
     $MPI "$BIN" --benchmarks_path "$DATA" --dataset "$ds" --k "$K" --nprobes "$np" $(flags "$v") \
-    --team "${lay%x*}" --group "${lay%x*}" --block "${lay#*x}" --presume_nq "$pn" \
+    $layout --presume_nq "$pn" \
     --csv "$OUT/log.csv" --measurements_dir "$OUT/measurements" --result_diag "$@" $EXTRA
 }
 
@@ -149,11 +172,11 @@ for ds in $DATASETS; do
         faiss)
           faiss "$ds" faiss 0 "$rep" "$NPS" --cache $SAVE ;;
         even)
-          for np in $NPS; do for l in $LAYOUTS; do for v in $VARIANT; do
+          for np in $NPS; do for l in $LAYOUTS auto; do for v in $VARIANT; do
             harmony "$v" "$ds" even "$l" "$np" "$rep" --cache $SAVE
           done; done; done ;;
         skew)
-          for w in $SKEWS; do for l in $LAYOUTS; do for v in $VARIANT; do
+          for w in $SKEWS; do for l in $LAYOUTS auto; do for v in $VARIANT; do
             harmony "$v" "$ds" "skew$w" "$l" "$NP1" "$rep" --cache $SAVE --HardInBalance --HardInBalanceTeam 2 --HardInBalanceTeamRatio "$w"
           done; done; done ;;
         ablation)

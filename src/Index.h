@@ -10,6 +10,8 @@
 
 namespace harmony {
 
+namespace costplan { struct Request; struct Layout; }  // cost_plan.h
+
 class Index {
    public:
     Index(size_t d = 0,
@@ -65,6 +67,7 @@ class Index {
         size_t hardInBalanceTeam;
         float hardInBalanceRatio;
         float hardInBalanceTeamRatio;
+        unsigned hardInBalanceSeed = 42;  // 作者固定用 42。--load_history 换一个种子，当作"过去的 query"
     };
     void train(size_t n, const float* codes, bool faiss = false, bool lite = false);
 
@@ -91,12 +94,18 @@ class Index {
     void postSearch();
     // ADSampling 和 DADE：把所有底库向量和簇中心乘同一个正交矩阵 P。距离不变，只改内存，不改硬盘上的索引
     void rotate(const std::vector<float>& P);
+    // --load-aware：数一下这 n 个 query 把每个簇搜了几次（每个 query 搜最近的 nprobe 个簇）
+    std::vector<double> countProbes(size_t n, const float* queries, Param* param, size_t workerCount);
+    // --cost_plan、--cost-model：估算每种布局的时间并打印，返回最快的布局。在 preSearch 之前调用。代码在 cost_plan.cpp
+    costplan::Layout costPlan(const costplan::Request& req, Param* param);
     // Declare other search-related methods
     std::unique_ptr<IVFScanBase> get_scanner(MetricType metric, OptLevel opt_level, size_t k, EdgeDevice edge_device_enabled = EdgeDevice::EDGEDEVIVE_DISABLED);
 
    private:
     void warmUpSearch(size_t n, const float* queries, size_t k, float* distances, idx_t* labels, idx_t* listidqueries);
     void findNearNprobeOfCentroidIds(size_t n, const float* queries);
+    // --load_route：把 query 换一个次序再搜，搜完把结果放回原来的次序
+    void searchRouted(size_t n, const float* queries, size_t k, float* distances, idx_t* labels);
    public:
     size_t d;
     size_t nlist;
@@ -146,6 +155,15 @@ class Index {
     SearchOrder groupSearchOrder, blockSearchOrder;
     vector<size_t> beginIVFs;
     vector<size_t> ivfCounts;
+    // ---- load-aware（load_aware.h） ----
+    std::vector<int> listTeam;  // --load-aware：每个簇属于哪个 team（从 1 开始），代替上面的两个范围
+    bool loadRoute = false;     // --load_route
+    bool probesKnown = false;   // listidqueries 已经算好了，search_group_master 不用再算
+    // 这个 team 有没有这个簇。没打开 load-aware 时，和作者的一样按编号的范围判断
+    bool inTeam(size_t list, size_t teamId) const {
+        return loadAware ? listTeam[list] == (int)teamId
+                         : list >= beginIVFs[teamId] && list < beginIVFs[teamId] + ivfCounts[teamId];
+    }
     std::unique_ptr<idx_t[]> listidqueries;
     double trainTime = 0, addTime = 0, preSearchTime = 0;
     // ---- 测量 ----

@@ -10,11 +10,15 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <numeric>
+#include <random>
 #include <string>
 #include <vector>
 
 #include "adsampling.h"
+#include "cost_plan.h"
 #include "dade_plug.h"  // 只能在这个 .cpp 里包含，原因见文件开头
+#include "load_aware.h"
 #include "measure.h"
 #include "tribase.h"
 #include "utils.h"
@@ -237,6 +241,46 @@ int main(int argc, char* argv[]) {
     program.add_argument("--dade_dir")
         .help("--dade-stripe: folder with P.fvecs, LMD.fvecs and E/; default <benchmarks_path>/<dataset>/dade")
         .default_value(std::string(""));
+    // ---- load-aware（load_aware.h）。baseline、adsampling、dade-stripe 都可以加 ----
+    program.add_argument("--load-aware")
+        .help("give the lists to the teams so that every team gets the same work, instead of ranges of list ids")
+        .default_value(false)
+        .implicit_value(true);
+    program.add_argument("--load_route")
+        .help("--load-aware: search a query first in the team that holds its nearest lists")
+        .default_value(false)
+        .implicit_value(true);
+    program.add_argument("--load_history")
+        .help("--load-aware: file with past queries (fvecs) that show how often each list is probed; default: 1000 "
+              "random base vectors. With --HardInBalance only the number of queries is taken from it, and their lists "
+              "are drawn again with another seed")
+        .default_value(std::string(""));
+    program.add_argument("--load_quota")
+        .help("--load-aware: a team stores at most this many times its even share of the base vectors")
+        .default_value(1.1)
+        .scan<'g', double>();
+    // ---- cost model（cost_plan.h）。baseline、adsampling、dade-stripe 都可以加 ----
+    program.add_argument("--cost-model")
+        .help("before the search, estimate the time of every layout and take the fastest; do not give --team, --group "
+              "and --block. Raises --presume_nq when the layout needs it")
+        .default_value(false)
+        .implicit_value(true);
+    program.add_argument("--cost_plan")
+        .help("only print the estimates of --cost-model; the run keeps its own --team, --group and --block")
+        .default_value(false)
+        .implicit_value(true);
+    program.add_argument("--cost_plan_sample")
+        .help("--cost-model, --cost_plan: how many random queries the master searches for the estimate")
+        .default_value(100ul)
+        .action([](const std::string& value) -> size_t { return std::stoul(value); });
+    program.add_argument("--cost_plan_seed")
+        .help("--cost-model, --cost_plan: seed for drawing them")
+        .default_value(0u)
+        .scan<'u', unsigned>();
+    program.add_argument("--cost_plan_alpha")
+        .help("--cost-model, --cost_plan: alpha in the paper's cost, which is only printed")
+        .default_value(1.0)
+        .scan<'g', double>();
     program.add_argument("--measurements_dir")
         .help("folder the measurement CSVs are appended to; default <benchmarks_path>/<dataset>/result/measurements")
         .default_value(std::string(""));
@@ -311,6 +355,34 @@ int main(int argc, char* argv[]) {
         if (dadeCfg.deltaD == 0 || !(dadeCfg.ps > 0.0f && dadeCfg.ps < 1.0f))
             wrong = "--dade_delta_d must be > 0 and --dade_ps in (0, 1)";
     }
+    // ---- load-aware 和 cost model 的设置 ----
+    loadAware = program.get<bool>("load-aware");
+    const bool loadRoute = program.get<bool>("load_route");
+    const bool costModel = program.get<bool>("cost-model");
+    const bool costPlan = costModel || program.get<bool>("cost_plan");  // 两个都要估算，只有 --cost-model 会换布局
+    for (const char* f : {"--load_route", "--load_history", "--load_quota"})
+        if (!loadAware && program.is_used(f)) wrong = std::string(f) + " only applies to --load-aware";
+    for (const char* f : {"--cost_plan_sample", "--cost_plan_seed", "--cost_plan_alpha"})
+        if (!costPlan && program.is_used(f)) wrong = std::string(f) + " only applies to --cost-model and --cost_plan";
+    if (loadAware || costPlan) {
+        const std::string flag = loadAware ? "--load-aware" : costModel ? "--cost-model" : "--cost_plan";
+        // 分簇和选布局都是针对一次搜索做的
+        if (program.get<std::string>("--mode") != "group" || program.get<size_t>("loop") != 1 ||
+            program.get<std::vector<size_t>>("nprobes").size() != 1 ||
+            program.get<std::vector<std::string>>("opt_levels").size() != 1 ||
+            program.get<std::vector<float>>("ratios").size() != 1)
+            wrong = flag + " needs --mode group, --loop 1 and one value for --nprobes, --opt_levels and --ratios";
+        for (const char* f : {"disablePruning", "run_faiss", "fullWarmUp"})
+            if (program.get<bool>(f)) wrong = flag + " cannot be combined with --" + f;
+    }
+    if (loadAware && !(program.get<double>("load_quota") >= 1)) wrong = "--load_quota must be >= 1";
+    if (costPlan) {
+        if (program.get<bool>("minorCut")) wrong = "--cost-model and --cost_plan cannot be combined with --minorCut";
+        if (program.get<size_t>("cost_plan_sample") == 0) wrong = "--cost_plan_sample must be > 0";
+        if (!costModel && program.get<size_t>("block") == 0) wrong = "--cost_plan needs --block";
+    }
+    for (const char* f : {"--team", "--group", "--block"})
+        if (costModel && program.is_used(f)) wrong = std::string("--cost-model picks the layout itself: leave out ") + f;
     if (!wrong.empty()) {
         std::cerr << wrong << std::endl;
         return 1;
@@ -318,6 +390,8 @@ int main(int argc, char* argv[]) {
     if (stripeCompact) {
         variant = "dade-stripe-compact";  // CSV 里用这个名字，和不带 compact 的分开
     }
+    // 打开的功能也写进名字，例如 dade-stripe-compact+cost-model+load-aware+route
+    variant += std::string(costModel ? "+cost-model" : "") + (loadAware ? "+load-aware" : "") + (loadRoute ? "+route" : "");
 
     int pro;
     MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &pro);
@@ -381,6 +455,10 @@ int main(int argc, char* argv[]) {
             cerr << "groupCount < teamCount" << endl;
             return 1;
         }
+        if (workerCount < 1 && (loadAware || costPlan)) {
+            cerr << "--load-aware and --cost-model need workers" << endl;
+            return 1;
+        }
         if (dadeStripe && teamSize < 2) {
             cerr << "--dade-stripe needs at least 2 workers per team" << endl;
             return 1;
@@ -389,6 +467,8 @@ int main(int argc, char* argv[]) {
 
     if (rank != 0) {
         if (!run_faiss) {
+            if (costPlan) costplan::measureMachines(rank, workerCount);  // 和 master 一起测机器的速度
+            if (costModel) MPI_Bcast(&presumeNq, 1, MPI_INT, 0, MPI_COMM_WORLD);  // 选好的布局可能要多留内存
             MPI_Barrier(MPI_COMM_WORLD);
             workerMain(rank, pruning, searchMode, blockSend, minorCut, adsampling ? &adsCfg : nullptr,
                        dadeStripe ? &dadeCfg : nullptr);
@@ -777,6 +857,48 @@ int main(int argc, char* argv[]) {
             return 0;
         }
 
+        // ---- load-aware：估计每个簇的工作量（load_aware.h 的 Step 1） ----
+        // 在旋转之前做。旋转不改变距离，所以最近的簇还是那些
+        loadaware::Balancer balancer;
+        if (loadAware) {
+            balancer.quota = program.get<double>("load_quota");
+            for (size_t l = 0; l < nlist; l++) balancer.size.push_back((double)index.lists[l].get_list_size());
+            const std::string file = program.get<std::string>("load_history");
+            size_t n = std::min((size_t)1000, nb), dims = d;
+            std::unique_ptr<float[]> past;  // 过去的 query
+            if (!file.empty()) {
+                std::tie(past, n, dims) = loadXvecs(file);
+                if (dims != d) {
+                    cerr << "--load_history: " << dims << " dims instead of " << d << endl;
+                    MPI_Abort(MPI_COMM_WORLD, 1);
+                }
+            } else {  // 没有文件：随机抽 n 个底库向量
+                past = std::make_unique<float[]>(n * d);
+                std::vector<size_t> all(nb), chosen;  // chosen 是从小到大的
+                std::iota(all.begin(), all.end(), 0);
+                std::mt19937 gen(7);
+                std::sample(all.begin(), all.end(), std::back_inserter(chosen), n, gen);
+                size_t l = 0, first = 0;  // 现在看到第 l 个簇，它的第一个向量在全部向量里排第 first
+                for (size_t i = 0; i < n; i++) {
+                    while (chosen[i] >= first + index.lists[l].get_list_size()) first += index.lists[l++].get_list_size();
+                    std::copy_n(index.lists[l].get_candidate_codes(chosen[i] - first), d, past.get() + i * d);
+                }
+            }
+            // --HardInBalance 直接随机决定搜哪些簇，所以"过去的 query"也要这样决定，只是种子不同
+            Index::Param pastParam;
+            pastParam.hardInBalance = hardInBalance && !file.empty();
+            pastParam.hardInBalanceTeam = hardInBalanceTeam;
+            pastParam.hardInBalanceRatio = inBalanceRatio;
+            pastParam.hardInBalanceTeamRatio = inBalanceTeamRatio;
+            pastParam.hardInBalanceSeed = 43;
+            index.nprobe = nprobes[0];
+            balancer.start(index.countProbes(n, past.get(), &pastParam, workerCount));
+            index.loadRoute = loadRoute;
+            cout << format("load_aware: work per list from {} {}, nprobe {}", n,
+                           file.empty() ? "random base vectors" : "past queries", nprobes[0])
+                 << endl;
+        }
+
         // ---- ADSampling 和 DADE stripe：搜索前，把底库向量、簇中心、query 都旋转一次 ----
         // 在索引存盘之后做，所以硬盘上的索引不变，其他方法还能用。
         // 旋转底库是一次性的准备，不算进搜索时间；旋转 query 算进每次搜索（两篇论文的代码都这样算）
@@ -788,7 +910,7 @@ int main(int argc, char* argv[]) {
             if (adsampling) {
                 P = ads::randomOrthogonal(d, adsCfg.seed);
             } else {
-                if (d % teamSize != 0) {  // 误差表是按全部 d 维算的，不能像 Harmony 那样丢掉最后几维
+                if (!costModel && d % teamSize != 0) {  // 误差表是按全部 d 维算的，不能像 Harmony 那样丢掉最后几维
                     std::cerr << "--dade-stripe: d=" << d << " must be divisible by the team size " << teamSize
                               << std::endl;
                     MPI_Abort(MPI_COMM_WORLD, 1);
@@ -810,6 +932,57 @@ int main(int argc, char* argv[]) {
                                 baseRotateSec, nq, queryRotateSec)
                  << endl;
         }
+
+        // ---- cost model：估算每种布局的时间（cost_plan.h）。返回最快的布局 ----
+        costplan::Machines machines;
+        if (costPlan) machines = costplan::measureMachines(rank, workerCount);  // worker 这时也在测
+        auto estimateLayouts = [&]() -> costplan::Layout {
+            costplan::Request req;
+            req.nq = nq;
+            req.k = k;
+            req.queries = query.get();
+            req.workerCount = workerCount;
+            req.choose = costModel;
+            if (!costModel) {  // --cost_plan：这次搜索用的布局，打印时标出来
+                req.teamCount = teamCount;
+                req.groupCount = groupCount;
+                req.blockCount = blockCount;
+            }
+            req.warmUpSearchList = warmUpSearchList;
+            req.warmUpSearchListSize = warmUpSearchListSize;
+            req.sample = program.get<size_t>("cost_plan_sample");
+            req.seed = program.get<unsigned>("cost_plan_seed");
+            req.alpha = program.get<double>("cost_plan_alpha");
+            req.stripe = dadeStripe;
+            req.compact = stripeCompact;
+            req.blockSend = blockSend;
+            req.machines = machines;
+            if (loadAware) req.partition = [&](size_t teams) { return balancer.plan(teams); };
+            req.route = loadRoute;
+            // 每个 team 有 B 个 worker 时的判断点，和 workerMain 里算的一样
+            if (adsampling) {
+                req.tests = [&](size_t B) {
+                    std::vector<std::vector<ads::Test>> tests;
+                    for (size_t s = 0; s < B; s++)
+                        tests.push_back(ads::buildTests(s * (d / B), d / B, d, adsCfg.deltaD, [&](int D, int i) {
+                            return ads::ratio(D, i, adsCfg.epsilon0);
+                        }));
+                    return tests;
+                };
+            } else if (dadeStripe) {
+                req.tests = [&](size_t B) {
+                    std::vector<int> positions(B);
+                    std::iota(positions.begin(), positions.end(), 0);
+                    return dadeplug::stripeTests(dadeTables, positions, d / B, dadeCfg.deltaD);
+                };
+            }
+            Index::Param param;
+            param.hardInBalance = hardInBalance;
+            param.hardInBalanceTeam = hardInBalanceTeam;
+            param.hardInBalanceRatio = inBalanceRatio;
+            param.hardInBalanceTeamRatio = inBalanceTeamRatio;
+            return index.costPlan(req, &param);
+        };
 
         auto doSearch = [&](auto nprobe, auto opt_level, auto ratio, auto early_stop_flag, auto f_time,
                             float* distances, idx_t* labels, Index::Param* param) -> Stats {
@@ -873,6 +1046,7 @@ int main(int argc, char* argv[]) {
             writeMeasurements(index.lastWorkerStats, index.stalenessSum, index.stalenessMax, index.stalenessCount,
                               index.noBoundCount, variant, teamCount, teamSize, groupCount, blockCount, nprobe, k, nq,
                               d, search_time, recall, measurementsDir);
+            if (loadAware) printLoad(index.lastWorkerStats, teamCount, teamSize);
             if (program.get<bool>("result_diag")) {
                 printf("HRESULT ids_hash=%016llx\n", hashLabels(labels, nq, k));
                 printWorkerStats(index.lastWorkerStats);
@@ -932,6 +1106,41 @@ int main(int argc, char* argv[]) {
                     // std::cout << YELLOW;
                     // oriStat.print();
                     // std::cout << RESET;
+
+                    // ---- cost model：在 barrier 之前决定布局，因为 worker 过了 barrier 就开始收数据 ----
+                    if (costPlan) {
+                        const costplan::Layout best = estimateLayouts();
+                        if (costModel) {
+                            if (best.teamCount == 0) {
+                                cerr << "--cost-model: no layout fits the dims and the queries" << endl;
+                                MPI_Abort(MPI_COMM_WORLD, 1);
+                            }
+                            teamCount = best.teamCount;
+                            teamSize = workerCount / teamCount;
+                            groupCount = best.groupCount;
+                            blockCount = best.blockCount;
+                            cout << format("cost_model: this run uses --team {} --group {} --block {}", teamCount,
+                                           groupCount, blockCount);
+                            if (best.presumeNq > (size_t)presumeNq) {
+                                cout << format(", buffers for {} queries instead of {}", best.presumeNq, presumeNq);
+                                presumeNq = (int)best.presumeNq;
+                            }
+                            cout << endl;
+                            MPI_Bcast(&presumeNq, 1, MPI_INT, 0, MPI_COMM_WORLD);
+                        }
+                    }
+
+                    // ---- load-aware：按选好的 team 数分簇（load_aware.h 的 Step 2） ----
+                    if (loadAware) {
+                        index.listTeam = balancer.plan(teamCount);
+                        const auto load = loadaware::perTeam(index.listTeam, balancer.load, teamCount);
+                        const auto stored = loadaware::perTeam(index.listTeam, balancer.size, teamCount);
+                        // 分完以后每个 team 的工作量差多少，存的向量差多少（最多的 ÷ 平均）
+                        cout << format("HLOADPLAN teams={} imbalance={:.4f} peak={:.4f} storage_peak={:.4f} quota={:.2f}",
+                                       teamCount, loadaware::imbalance(load), loadaware::peak(load),
+                                       loadaware::peak(stored), balancer.quota)
+                             << endl;
+                    }
 
                     MPI_Barrier(MPI_COMM_WORLD);
                     if (dadeStripe && !dadeSent) {  // worker 过了这个 barrier 就在等这两张表

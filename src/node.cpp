@@ -685,6 +685,10 @@ void GroupWorker::init(int rank, bool blockSend) {
     // InitInfo: Receive initial configuration
     MPI_Recv(&info, sizeof(InitInfo), MPI_BYTE, 0, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
     info.print();
+    if (loadAware) {  // 每个簇属于哪个 team
+        listTeam.resize(info.nlist);
+        MPI_Recv(listTeam.data(), (int)info.nlist, MPI_INT, 0, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+    }
 
     index = std::make_unique<Index>(info.d, info.nlist, info.nprobe);
 
@@ -693,13 +697,15 @@ void GroupWorker::init(int rank, bool blockSend) {
     MPI_Recv(listSizes.get(), info.nlist * sizeof(size_t), MPI_BYTE, 0, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
 
 #pragma omp parallel for
-    for (size_t i = info.startIVFId; i < info.startIVFId + info.ivfCount; i++) {
+    for (size_t i = 0; i < info.nlist; i++) {
+        if (!owns(i)) continue;  // 只处理自己 team 的簇
         index->lists[i].reset(listSizes[i], info.block_dim, 0);
     }
     watch.print("lists");
         
     vector<std::unique_ptr<size_t[]>> stripeIds(info.nlist);  // --dade-stripe：先收到这里，placeStripes 再放好
-    for (size_t i = info.startIVFId; i < info.startIVFId + info.ivfCount; i++) {
+    for (size_t i = 0; i < info.nlist; i++) {
+        if (!owns(i)) continue;  // 只处理自己 team 的簇
         if (dadeStripe) stripeIds[i] = std::make_unique<size_t[]>(listSizes[i]);
         MPI_Recv(dadeStripe ? stripeIds[i].get() : index->lists[i].candidate_id.get(), listSizes[i] * sizeof(size_t), MPI_BYTE, 0, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
     }
@@ -708,11 +714,13 @@ void GroupWorker::init(int rank, bool blockSend) {
     // }
 
     auto listCodesBuffer = vector<std::unique_ptr<float[]>>(info.nlist);
-    for (size_t i = info.startIVFId; i < info.startIVFId + info.ivfCount; i++) {
+    for (size_t i = 0; i < info.nlist; i++) {
+        if (!owns(i)) continue;  // 只处理自己 team 的簇
         listCodesBuffer[i] = std::make_unique<float[]>(listSizes[i] * info.d);
         MPI_Recv(listCodesBuffer[i].get(), listSizes[i] * info.d , MPI_FLOAT, 0, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
     }
-    for (size_t i = info.startIVFId; i < info.startIVFId + info.ivfCount; i++) {
+    for (size_t i = 0; i < info.nlist; i++) {
+        if (!owns(i)) continue;  // 只处理自己 team 的簇
         if (dadeStripe) break;  // 由下面的 placeStripes 来存
         copy_n_partial_vector(listCodesBuffer[i].get(), index->lists[i].candidate_codes.get(), info.d, info.block_dim,
                               (info.rankInsideTeam - 1) * info.block_dim, listSizes[i]);
@@ -782,7 +790,8 @@ void GroupWorker::placeStripes(const vector<std::unique_ptr<size_t[]>>& ids,
     }
     // Step 2：第 v 个向量属于 stripe v % T，同一个 stripe 的存在一起
 #pragma omp parallel for schedule(dynamic)
-    for (size_t i = info.startIVFId; i < info.startIVFId + info.ivfCount; i++) {
+    for (size_t i = 0; i < info.nlist; i++) {
+        if (!owns(i)) continue;  // 只处理自己 team 的簇
         const size_t L = listSizes[i];
         IVF& list = index->lists[i];
         for (size_t v = 0; v < L; v++) {
@@ -849,7 +858,7 @@ void GroupWorker::receiveQuery() {
                 idx_t s = 0;
                 for (size_t i = 0; i < info.nprobe; i++) {
                     size_t ivfId = listidqueries[q * info.nprobe + i];
-                    if (ivfId >= info.startIVFId && ivfId < info.startIVFId + info.ivfCount)
+                    if (owns(ivfId))
                         s += stripeSize(listSizes[ivfId], T, c);
                 }
                 stripePreSum[c][q + 1] = stripePreSum[c][q] + s;
@@ -1053,7 +1062,7 @@ void GroupWorker::single_thread_searchBlock(size_t n, size_t blockId, size_t gro
         for (size_t i = 0; i < info.nprobe; i++) {
             idx_t ivfId = listidqueries[q * info.nprobe + i];
 
-            if(ivfId >= info.startIVFId && ivfId < info.startIVFId + info.ivfCount) {
+            if(owns(ivfId)) {
 
                 IVF& list = index->lists[ivfId];
 
@@ -1152,7 +1161,7 @@ void GroupWorker::searchBlock(size_t blockId, size_t groupId) {
 
             idx_t ivfId = listidqueries[q * info.nprobe + i];
 
-            if(ivfId >= info.startIVFId && ivfId < info.startIVFId + info.ivfCount) {
+            if(owns(ivfId)) {
 
                 IVF& list = index->lists[ivfId];
 
@@ -1464,7 +1473,7 @@ void GroupWorker::searchBlockCompact(size_t blockId, size_t groupId, const uint3
         size_t at = inOff[i];   // 读到消息里的第几个向量
         for (size_t p = 0; p < info.nprobe; p++) {
             const size_t ivfId = listidqueries[q * info.nprobe + p];
-            if (ivfId < info.startIVFId || ivfId >= info.startIVFId + info.ivfCount) continue;
+            if (!owns(ivfId)) continue;
             const size_t n = stripeSize(listSizes[ivfId], T, stripe), first = stripeBegin(listSizes[ivfId], T, stripe);
             const float* codes = index->lists[ivfId].get_candidate_codes() + first * info.block_dim;
             // 算这个 stripe 里的第 v 个向量。run = 前面的 worker 算出的距离之和

@@ -5,6 +5,8 @@ set(SRC_FILES
     Index.cpp
     IVF.cpp
     node.cpp
+    load_aware.cpp
+    cost_plan.cpp
     # utils.cpp
 )
 

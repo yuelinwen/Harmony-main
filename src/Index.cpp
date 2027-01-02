@@ -279,6 +279,7 @@ void Index::preSearch(size_t nb, size_t workerCount, size_t blockCount, size_t w
             size_t beginIVF = (teamId - 1) * (nlist / param->teamCount);
             size_t ivfCount = (teamId == param->teamCount) ? (nlist - beginIVF) : (nlist / param->teamCount);
 
+            if (loadAware) beginIVF = ivfCount = 0;  // 不按范围分，看 listTeam
             beginIVFs[teamId] = beginIVF;
             ivfCounts[teamId] = ivfCount;
 
@@ -289,6 +290,7 @@ void Index::preSearch(size_t nb, size_t workerCount, size_t blockCount, size_t w
             MPI_Send(&info, sizeof(info), MPI_BYTE, rank, 0, MPI_COMM_WORLD);
             // if(rank == 1)
             //     out.write(reinterpret_cast<const char*>(&info), sizeof(GroupWorker::InitInfo));
+            if (loadAware) MPI_Send(listTeam.data(), (int)nlist, MPI_INT, rank, 0, MPI_COMM_WORLD);
 
             auto listSizes = std::make_unique<size_t[]>(nlist);
             for (size_t listId = 0; listId < nlist; listId++) {
@@ -300,7 +302,8 @@ void Index::preSearch(size_t nb, size_t workerCount, size_t blockCount, size_t w
             // if(rank == 1)
             //     out.write(reinterpret_cast<const char*>(listSizes.get()), nlist * sizeof(size_t));
 
-            for (size_t i = beginIVF; i < beginIVF + ivfCount; i++) {
+            for (size_t i = 0; i < nlist; i++) {
+                if (!inTeam(i, teamId)) continue;  // 只发这个 team 的簇
                 MPI_Send(lists[i].candidate_id.get(), listSizes[i] * sizeof(size_t), MPI_BYTE, rank, 0, MPI_COMM_WORLD);
                 // if(rank == 1)
                 //     out.write(reinterpret_cast<const char*>(lists[i].candidate_id.get()), listSizes[i] *
@@ -308,10 +311,12 @@ void Index::preSearch(size_t nb, size_t workerCount, size_t blockCount, size_t w
             }
 
             auto listCodesBuffer = vector<std::unique_ptr<float[]>>(info.nlist);
-            for (size_t i = beginIVF; i < beginIVF + ivfCount; i++) {
+            for (size_t i = 0; i < nlist; i++) {
+                if (!inTeam(i, teamId)) continue;
                 listCodesBuffer[i] = std::make_unique<float[]>(listSizes[i] * info.block_dim);
             }
-            for (size_t listId = beginIVF; listId < beginIVF + ivfCount; listId++) {
+            for (size_t listId = 0; listId < nlist; listId++) {
+                if (!inTeam(listId, teamId)) continue;
                 IVF& list = lists[listId];
                 copy_n_partial_vector(list.candidate_codes.get(), listCodesBuffer[listId].get(), info.d, info.block_dim,
                                       (rankInSideTeam - 1) * info.block_dim, list.get_list_size());
@@ -320,7 +325,8 @@ void Index::preSearch(size_t nb, size_t workerCount, size_t blockCount, size_t w
                 //     out.write(reinterpret_cast<const char*>(listCodesBuffer[listId].get()), list.get_list_size() *
                 //     info.block_dim * sizeof(float));
             }
-            for (size_t listId = beginIVF; listId < beginIVF + ivfCount; listId++) {
+            for (size_t listId = 0; listId < nlist; listId++) {
+                if (!inTeam(listId, teamId)) continue;
                 IVF& list = lists[listId];
                 MPI_Send(list.candidate_codes.get(), list.get_list_size() * d, MPI_FLOAT, rank, 0, MPI_COMM_WORLD);
             }
@@ -939,7 +945,7 @@ void Index::findNearNprobeOfCentroidIds(size_t n, const float* queries) {
             printVector(nlistPerTeam[i], BLUE, format("{}", i));
         }
         std::random_device rd;  // Obtain a random seed from the system
-        std::mt19937 gen(42);   // Initialize the random number generator (Mersenne Twister)
+        std::mt19937 gen(param->hardInBalanceSeed);   // Initialize the random number generator (Mersenne Twister)
 
         // Define a uniform integer distribution within the range [min, max]
         vector<std::uniform_int_distribution<>> dis = vector<std::uniform_int_distribution<>>(workerCount);
@@ -1076,7 +1082,7 @@ void Index::search_group_master(size_t n, const float* queries, size_t k, float*
     MyStopWatch watch(true, "search_group_master", CRAN);
 
     // Find the centroid IDs for the n queries corresponding to nprobe
-    findNearNprobeOfCentroidIds(n, queries);
+    if (!probesKnown) findNearNprobeOfCentroidIds(n, queries);
 
     // 3. Broadcast the query count (n) and k (number of nearest neighbors)
     MPI_Bcast(&n, sizeof(n), MPI_BYTE, 0, MPI_COMM_WORLD);
@@ -1098,7 +1104,7 @@ void Index::search_group_master(size_t n, const float* queries, size_t k, float*
         for (size_t i = 0; i < nprobe; i++) {
             idx_t listId = listIds[i];
             for (size_t teamId = 1; teamId <= param->teamCount; teamId++) {
-                if (listId >= beginIVFs[teamId] && listId < beginIVFs[teamId] + ivfCounts[teamId]) {
+                if (inTeam(listId, teamId)) {
                     queryCompareSize[teamId][q] += lists[listId].get_list_size();
                     // cout << format("rank {} q{} listid {}", rank, q, listId) << endl;
                 }
@@ -1274,6 +1280,45 @@ void Index::search_group_master(size_t n, const float* queries, size_t k, float*
 
     // cout << CRAN << "finish search" << RESET << endl;
 }
+std::vector<double> Index::countProbes(size_t n, const float* queries, Param* param, size_t workerCount) {
+    this->param = param;  // findNearNprobeOfCentroidIds 要用。preSearch 会再设一次
+    this->workerCount = workerCount;
+    findNearNprobeOfCentroidIds(n, queries);
+    std::vector<double> probes(nlist, 0);
+    for (size_t i = 0; i < n * nprobe; i++) probes[listidqueries[i]]++;
+    return probes;
+}
+
+void Index::searchRouted(size_t n, const float* queries, size_t k, float* distances, idx_t* labels) {
+    // Step 1：每个 query 要搜哪些簇
+    findNearNprobeOfCentroidIds(n, queries);
+    // Step 2：决定新的次序，第 i 行放第 row[i] 个 query
+    std::vector<size_t> firstTeam;  // 每个 group 第一个搜的 team
+    for (const auto& chain : groupSearchOrder.searchedWorkerOrder) firstTeam.push_back((size_t)chain[0]);
+    const std::vector<size_t> row = loadaware::route(listidqueries.get(), n, nprobe, listTeam, firstTeam);
+    // Step 3：按新的次序，把 query 和它们要搜的簇抄一份
+    std::unique_ptr<idx_t[]> asked = std::move(listidqueries);  // 原来的次序，最后要还回去
+    listidqueries = std::make_unique<idx_t[]>(n * nprobe);
+    std::vector<float> sorted(n * d), dis(n * k);
+    std::vector<idx_t> ids(n * k);
+#pragma omp parallel for
+    for (size_t i = 0; i < n; i++) {
+        std::copy_n(queries + row[i] * d, d, sorted.data() + i * d);
+        std::copy_n(asked.get() + row[i] * nprobe, nprobe, listidqueries.get() + i * nprobe);
+    }
+    // Step 4：照常搜索
+    init_result(metric, n * k, dis.data(), ids.data());
+    probesKnown = true;
+    search_group_master(n, sorted.data(), k, dis.data(), ids.data());
+    probesKnown = false;
+    // Step 5：把结果放回原来的次序
+    for (size_t i = 0; i < n; i++) {
+        std::copy_n(dis.data() + i * k, k, distances + row[i] * k);
+        std::copy_n(ids.data() + i * k, k, labels + row[i] * k);
+    }
+    listidqueries = std::move(asked);
+}
+
 void Index::single_thread_search_block(size_t n, const float* queries, size_t k, float* distances, idx_t* labels) {
     this->blockSize = n / blockCount;
     printIndex();
@@ -1749,7 +1794,8 @@ Stats Index::search(size_t n, const float* queries, size_t k, float* distances, 
             search_divide_ivf(n, queries, k, distances, labels);
         } else if (param->mode == SearchMode::DIVIDE_GROUP) {
             std::cout << BLUE << "Group version of search" << RESET << std::endl;
-            search_group_master(n, queries, k, distances, labels);
+            if (loadRoute) searchRouted(n, queries, k, distances, labels);
+            else search_group_master(n, queries, k, distances, labels);
         } else if (param->mode == SearchMode::ORIGINAL) {
             cout << YELLOW << "Original version of search" << endl;
 

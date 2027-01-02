@@ -13,6 +13,7 @@
 #include "utils.h"
 #include "heap.hpp"
 #include "IVFScan.hpp"
+#include "load_aware.h"
 #include "order.h"
 #include "runstats.h"
 
@@ -556,6 +557,15 @@ public:
 
 
     void init(int rank, bool blockSend);
+
+    // ---- --load-aware（load_aware.h） ----
+    std::vector<int> listTeam;  // 每个簇属于哪个 team（从 1 开始），master 发来的。没打开时是空的
+    // 这个 worker 的 team 有没有这个簇。没打开 load-aware 时，和作者的一样按编号的范围判断
+    bool owns(size_t ivfId) const {
+        return loadAware ? listTeam[ivfId] == (int)info.teamId
+                         : ivfId >= info.startIVFId && ivfId < info.startIVFId + info.ivfCount;
+    }
+
     bool shouldSendHeap(size_t blockId) {
         return blockSearchOrder.sendNextWorker[info.rankInsideTeam][blockId] == 0;
     }

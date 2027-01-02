@@ -6,7 +6,8 @@
 列的意思：
   section     faiss / even / skew0.8 / noprune / blocksend / noopt / build
   method      作者的 Harmony：1xN = Harmony-dimension，Nx1 = Harmony-vector，其他 = Harmony
-              我们加的方法：adsampling、dade-stripe、dade-stripe-compact
+              我们加的方法：adsampling、dade-stripe、dade-stripe-compact，后面可以带 +load-aware、+route、+cost-model
+  layout      team 数 x 每个 team 的 worker 数。auto:2x4 = --cost-model 自动选了 2x4
   speedup     QPS ÷ 同一个 nprobe 的 Faiss QPS
   compute_s、comm_s、other_s   每个 worker 平均的计算、等待和传输、其他时间（论文 6.3.1）
   busy_skew   最忙的 worker 的计算时间 ÷ 平均
@@ -42,6 +43,7 @@ def method(layout, variant):
 
 # Step 1：读每个日志。runs[(数据集, 实验, 方法, 布局, k, nprobe)] = 每次重复的结果
 runs, bad = {}, []
+picked = {}  # 和 runs 的键一样：--cost-model 选了哪些布局
 logs = os.path.join(out, "logs")
 for ds in sorted(os.listdir(logs)):
     for name in sorted(os.listdir(os.path.join(logs, ds))):
@@ -59,6 +61,10 @@ for ds in sorted(os.listdir(logs)):
                 runs.setdefault((ds, section, variant, layout, int(k), int(r["nprobe"])), []).append(r)
         else:
             found = [fields(x) for x in lines if x.startswith("HSTATS ")]
+            t = [f"{a}x{b}" for a, b in re.findall(r"^cost_model: this run uses --team (\d+) --group \d+ --block (\d+)",
+                                                   "\n".join(lines), re.M)]
+            if found and t:
+                picked.setdefault((ds, section, variant, layout, int(k), int(nprobe)), set()).update(t)
             for r in found:
                 r["prune"] = [fields(x)["rate"] for x in lines if x.startswith("HPRUNE ")]
                 runs.setdefault((ds, section, variant, layout, int(k), int(nprobe)), []).append(r)
@@ -74,7 +80,9 @@ for ds in sorted(os.listdir(logs)):
 rows = []
 for (ds, section, variant, layout, k, nprobe), rs in sorted(runs.items()):
     mid = lambda key: median(r[key] for r in rs)
-    row = {"dataset": ds, "section": section, "method": method(layout, variant), "layout": layout, "k": k,
+    auto = picked.get((ds, section, variant, layout, k, nprobe))
+    row = {"dataset": ds, "section": section, "method": method(layout, variant),
+           "layout": "auto:" + "/".join(sorted(auto)) if auto else layout, "k": k,
            "nprobe": nprobe,
            "reps": len(rs), "qps": f"{mid('qps'):.1f}", "qps_min": f"{min(r['qps'] for r in rs):.1f}",
            "qps_max": f"{max(r['qps'] for r in rs):.1f}", "recall": f"{mid('recall'):.4f}"}

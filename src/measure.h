@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "load_aware.h"
 #include "runstats.h"
 #include "utils.h"
 
@@ -169,6 +170,24 @@ inline void writeMeasurements(const std::vector<WorkerStat>& all, const std::vec
            << sum.bytesFwd << sum.compareByPos[0] << std::format("{:.4f}", runSkew)
            << std::format("{:.4f}", percent(staleSum, staleCount)) << sum.maxRssKb / 1024 << groupCount << blockCount
            << groupSize << blockSize << std::endl;
+}
+
+// --load-aware：打印一行 HLOAD，看搜索时负载到底均不均匀。
+//   team_...     每个 team 算了多少维
+//   worker_...   每个 worker 算了多少维
+//   busy_...     每个 worker 计算了几秒
+// imbalance = 标准差 ÷ 平均，0 最好；peak = 最大 ÷ 平均，1 最好
+inline void printLoad(const std::vector<WorkerStat>& all, size_t teamCount, size_t teamSize) {
+    std::vector<double> teamDims(teamCount, 0), dims, busy;
+    for (size_t r = 1; r < all.size(); r++) {
+        dims.push_back((double)all[r].dimsEval());
+        busy.push_back(all[r].searchTime);
+        teamDims[(r - 1) / teamSize] += dims.back();
+    }
+    printf("HLOAD team_imbalance=%.4f team_peak=%.4f worker_imbalance=%.4f worker_peak=%.4f "
+           "busy_imbalance=%.4f busy_peak=%.4f\n",
+           loadaware::imbalance(teamDims), loadaware::peak(teamDims), loadaware::imbalance(dims),
+           loadaware::peak(dims), loadaware::imbalance(busy), loadaware::peak(busy));
 }
 
 }  // namespace harmony
